@@ -51,6 +51,8 @@ public class MainActivity extends Activity {
     public static final String KEY_HA_TOKEN = "ha_token";
     public static final String KEY_HA_FILTER = "ha_light_filter";
     public static final String KEY_ZEPP_APP_TOKEN = "zepp_app_token";
+    public static final String KEY_ZEPP_USER_ID = "zepp_user_id";
+    public static final String KEY_ZEPP_API_HOST = "zepp_api_host";
     public static final String KEY_CUSTOM_APP_NAMES = "custom_app_names";
     public static final String KEY_AGPS_FORMAT = "agps_format_mode"; // 2 = EPO (0x8C/8D/8E Balance 2), 3 = LTO (0x8B)
     public static final String KEY_AGPS_MIGRATED_EPO_V1 = "agps_migrated_epo_v1";
@@ -63,6 +65,7 @@ public class MainActivity extends Activity {
     public static final String ACTION_ONE_CLICK_AGPS = "com.amazfit.balance2fix.ACTION_ONE_CLICK_AGPS";
     public static final String ACTION_INSTALL_ZPK = "com.amazfit.balance2fix.ACTION_INSTALL_ZPK";
     public static final String ACTION_ZPK_INSTALL_PROGRESS = "com.amazfit.balance2fix.ACTION_ZPK_INSTALL_PROGRESS";
+    public static final String ACTION_IMPORT_APP_META_BUNDLE = "com.amazfit.balance2fix.ACTION_IMPORT_APP_META_BUNDLE";
     private static final int REQ_PICK_ZPK = 4091;
 
     private Switch swWeather;
@@ -281,6 +284,8 @@ public class MainActivity extends Activity {
         intent.putExtra(KEY_HA_TOKEN, prefs.getString(KEY_HA_TOKEN, ""));
         intent.putExtra(KEY_HA_FILTER, prefs.getString(KEY_HA_FILTER, ""));
         intent.putExtra(KEY_ZEPP_APP_TOKEN, prefs.getString(KEY_ZEPP_APP_TOKEN, ""));
+        intent.putExtra(KEY_ZEPP_USER_ID, prefs.getString(KEY_ZEPP_USER_ID, ""));
+        intent.putExtra(KEY_ZEPP_API_HOST, prefs.getString(KEY_ZEPP_API_HOST, ""));
         intent.putExtra(KEY_CUSTOM_APP_NAMES, prefs.getString(KEY_CUSTOM_APP_NAMES, ""));
         intent.putExtra(KEY_AGPS_FORMAT, prefs.getInt(KEY_AGPS_FORMAT, 2));
         sendBroadcast(intent);
@@ -725,65 +730,97 @@ public class MainActivity extends Activity {
     private void readZeppTokenViaRoot() {
         if (tvZeppTokenResult != null) {
             tvZeppTokenResult.setVisibility(View.VISIBLE);
-            tvZeppTokenResult.setText("⏳ 正在透過 Root 解密讀取 Zepp App (hm_id_sdk_android MMKV) 的 apptoken...");
+            tvZeppTokenResult.setText("⏳ 正在透過 Root 解密讀取 Zepp App (hm_id_sdk_android MMKV) 與本機小程式快取...");
             tvZeppTokenResult.setTextColor(Color.parseColor("#4FC3F7"));
         }
         new Thread(new Runnable() {
             @Override
             public void run() {
                 String foundToken = null;
+                String foundUid = null;
+                String foundApiHost = null;
+                int importedLocalApps = 0;
                 String errMsg = null;
                 try {
-                    // 1. Primary (Zepp v8/v9+): AES-128-CFB encrypted MMKV at files/mmkv/hm_id_sdk_android
-                    byte[] mmkvBin = readRootFileBytes("/data/data/com.huami.watch.hmwatchmanager/files/mmkv/hm_id_sdk_android");
-                    byte[] mmkvCrc = readRootFileBytes("/data/data/com.huami.watch.hmwatchmanager/files/mmkv/hm_id_sdk_android.crc");
-                    if (mmkvBin != null && mmkvBin.length > 8 && mmkvCrc != null && mmkvCrc.length >= 28) {
-                        int actualSize = (mmkvBin[0] & 0xFF)
-                                | ((mmkvBin[1] & 0xFF) << 8)
-                                | ((mmkvBin[2] & 0xFF) << 16)
-                                | ((mmkvBin[3] & 0xFF) << 24);
-                        if (actualSize > 0 && actualSize <= mmkvBin.length - 4) {
-                            byte[] key = "huami_kv_persist".getBytes(StandardCharsets.UTF_8);
-                            byte[] iv = java.util.Arrays.copyOfRange(mmkvCrc, 12, 28);
-                            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/CFB/NoPadding");
-                            cipher.init(javax.crypto.Cipher.DECRYPT_MODE,
-                                    new javax.crypto.spec.SecretKeySpec(key, "AES"),
-                                    new javax.crypto.spec.IvParameterSpec(iv));
-                            byte[] plain = cipher.doFinal(mmkvBin, 4, actualSize);
-                            foundToken = extractAppTokenFromDump(new String(plain, StandardCharsets.UTF_8));
+                    // 0. Verify su availability & permission first so errors are crystal clear
+                    StringBuilder suErr = new StringBuilder();
+                    byte[] idOut = runRootCommandBytes("id", suErr);
+                    if (idOut == null || !new String(idOut, StandardCharsets.UTF_8).contains("uid=0")) {
+                        errMsg = "Root 權限未授予（請在 KernelSU / Magisk 授予本 App 超級使用者權限）。"
+                                + (suErr.length() > 0 ? (" [" + suErr.toString().trim() + "]") : "");
+                    } else {
+                        // 1. Primary (Zepp v8/v9+): AES-128-CFB128 encrypted MMKV at files/mmkv/hm_id_sdk_android
+                        // Use --mount-master + /data_mirror/data_ce/null/0 fallback for Android 13-16 App Data Isolation!
+                        byte[] mmkvBin = readZeppRootFileBytes("files/mmkv/hm_id_sdk_android");
+                        byte[] mmkvCrc = readZeppRootFileBytes("files/mmkv/hm_id_sdk_android.crc");
+                        if (mmkvBin != null && mmkvBin.length > 8 && mmkvCrc != null && mmkvCrc.length >= 28) {
+                            int actualSize = (mmkvBin[0] & 0xFF)
+                                    | ((mmkvBin[1] & 0xFF) << 8)
+                                    | ((mmkvBin[2] & 0xFF) << 16)
+                                    | ((mmkvBin[3] & 0xFF) << 24);
+                            if (actualSize > 0 && actualSize <= mmkvBin.length - 4) {
+                                byte[] key = "huami_kv_persist".getBytes(StandardCharsets.UTF_8);
+                                byte[] iv = java.util.Arrays.copyOfRange(mmkvCrc, 12, 28);
+                                byte[] plain = decryptAes128Cfb128(mmkvBin, 4, actualSize, key, iv);
+                                String dump = new String(plain, StandardCharsets.UTF_8);
+                                foundToken = extractAppTokenFromDump(dump);
+                                foundUid = extractUserIdFromDump(dump);
+                                foundApiHost = extractMifitHostFromDump(dump);
+                            }
                         }
-                    }
 
-                    // 2. Fallback (older Zepp): plaintext shared_prefs/hm_id_sdk_android.xml
-                    if (foundToken == null || foundToken.isEmpty()) {
-                        byte[] xmlBytes = readRootFileBytes("/data/data/com.huami.watch.hmwatchmanager/shared_prefs/hm_id_sdk_android.xml");
-                        if (xmlBytes != null && xmlBytes.length > 0) {
-                            foundToken = extractAppTokenFromDump(new String(xmlBytes, StandardCharsets.UTF_8));
+                        // 2. Fallback (older Zepp): plaintext shared_prefs/hm_id_sdk_android.xml
+                        if (foundToken == null || foundToken.isEmpty()) {
+                            byte[] xmlBytes = readZeppRootFileBytes("shared_prefs/hm_id_sdk_android.xml");
+                            if (xmlBytes != null && xmlBytes.length > 0) {
+                                String dump = new String(xmlBytes, StandardCharsets.UTF_8);
+                                foundToken = extractAppTokenFromDump(dump);
+                                if (foundUid == null) foundUid = extractUserIdFromDump(dump);
+                            }
                         }
-                    }
 
-                    if (foundToken == null || foundToken.isEmpty()) {
-                        errMsg = "找不到 app_token（請確認手機有安裝並登入官方 Zepp App，且已授予本 App Root 權限；或使用電腦工具 huami-token 取得後手動貼上）。";
+                        // 3. Also import local Zepp light_app_store device.zip icons & names (pre-installed system apps like Weather/SunMoon/AmazHA)
+                        importedLocalApps = scanAndImportZeppLocalAppsViaRoot();
+
+                        if (foundToken == null || foundToken.isEmpty()) {
+                            errMsg = "找不到 app_token（mmkvBin=" + (mmkvBin != null ? mmkvBin.length : 0)
+                                    + "B, mmkvCrc=" + (mmkvCrc != null ? mmkvCrc.length : 0)
+                                    + "B；請確認已登入官方 Zepp App）。";
+                        }
                     }
                 } catch (Throwable t) {
-                    errMsg = "Root 讀取失敗：" + t.getMessage();
+                    errMsg = "Root 讀取失敗：" + t.getClass().getSimpleName() + ": " + t.getMessage();
                 }
                 final String tok = foundToken;
+                final String uid = foundUid != null ? foundUid : "";
+                final String apiHost = foundApiHost != null ? foundApiHost : "";
+                final int localCount = importedLocalApps;
                 final String err = errMsg;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         if (tok != null && !tok.isEmpty()) {
                             if (etZeppToken != null) etZeppToken.setText(tok);
+                            SharedPreferences prefs = getSafePrefs();
+                            prefs.edit()
+                                    .putString(KEY_ZEPP_APP_TOKEN, tok)
+                                    .putString(KEY_ZEPP_USER_ID, uid)
+                                    .putString(KEY_ZEPP_API_HOST, apiHost)
+                                    .apply();
+                            makePrefsWorldReadable();
                             saveAndSyncConfig();
                             if (tvZeppTokenResult != null) {
                                 String preview = tok.length() > 16 ? (tok.substring(0, 12) + "..." + tok.substring(tok.length() - 4)) : tok;
-                                tvZeppTokenResult.setText("✅ 成功讀取 Zepp apptoken (" + preview + ") 並已同步至 Notify！正在自動測試查詢...");
+                                String extra = (uid.isEmpty() ? "" : (" | uid=" + uid))
+                                        + (apiHost.isEmpty() ? "" : (" | " + apiHost))
+                                        + (localCount > 0 ? ("\n📦 已同步 " + localCount + " 個 Zepp 本機快取小程式名稱與縮圖") : "");
+                                tvZeppTokenResult.setText("✅ 成功讀取 Zepp apptoken (" + preview + ")" + extra + "\n⏳ 正在自動測試雲端查詢...");
                                 tvZeppTokenResult.setTextColor(Color.parseColor("#81C784"));
                             }
                             testZeppTokenAndLookup();
                         } else if (tvZeppTokenResult != null) {
-                            tvZeppTokenResult.setText("❌ " + err);
+                            String extra = localCount > 0 ? ("\n📦 已同步 " + localCount + " 個 Zepp 本機快取小程式。") : "";
+                            tvZeppTokenResult.setText("❌ " + err + extra);
                             tvZeppTokenResult.setTextColor(Color.parseColor("#FF8A80"));
                         }
                     }
@@ -792,38 +829,223 @@ public class MainActivity extends Activity {
         }, "ZeppToken-Root").start();
     }
 
-    private static byte[] readRootFileBytes(String path) {
+    /**
+     * Pure AES-128-CFB128 decryption implemented on top of AES/ECB/NoPadding.
+     * Works identically on every Android Conscrypt/BoringSSL and JVM build (matches MMKV OpenSSL AES_cfb128_encrypt).
+     */
+    private static byte[] decryptAes128Cfb128(byte[] data, int offset, int length, byte[] key, byte[] iv) throws Exception {
+        javax.crypto.Cipher ecb = javax.crypto.Cipher.getInstance("AES/ECB/NoPadding");
+        ecb.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(key, "AES"));
+        byte[] feedback = java.util.Arrays.copyOf(iv, 16);
+        byte[] out = new byte[length];
+        int pos = 0;
+        while (pos < length) {
+            byte[] keystream = ecb.doFinal(feedback);
+            int chunk = Math.min(16, length - pos);
+            for (int i = 0; i < chunk; i++) {
+                byte ct = data[offset + pos + i];
+                out[pos + i] = (byte) (ct ^ keystream[i]);
+                feedback[i] = ct;
+            }
+            pos += chunk;
+        }
+        return out;
+    }
+
+    private int scanAndImportZeppLocalAppsViaRoot() {
         try {
-            Process proc = Runtime.getRuntime().exec(new String[]{"su", "-c", "cat '" + path + "'"});
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-            try (InputStream is = proc.getInputStream()) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = is.read(buf)) > 0) {
-                    bos.write(buf, 0, n);
-                    if (bos.size() > 2 * 1024 * 1024) break;
+            JSONArray bundle = new JSONArray();
+            java.util.Set<Integer> seenAppIds = new java.util.HashSet<>();
+
+            // 1. Scan local Zepp light_app_store/*/device.zip (offline icons + i18n names)
+            byte[] listOut = runRootCommandBytes(
+                    "find /data/data/com.huami.watch.hmwatchmanager/files/light_app_store /data_mirror/data_ce/null/0/com.huami.watch.hmwatchmanager/files/light_app_store -name device.zip 2>/dev/null | head -n 40",
+                    null);
+            if (listOut != null && listOut.length > 0) {
+                String[] paths = new String(listOut, StandardCharsets.UTF_8).split("\\r?\\n");
+                for (String p : paths) {
+                    String trimmed = p.trim();
+                    if (trimmed.isEmpty() || !trimmed.endsWith("device.zip")) continue;
+                    byte[] devZip = readRootFileBytes(trimmed);
+                    if (devZip == null || devZip.length < 32) continue;
+                    JSONObject item = ZeppAppMetadataManager.extractCompactMetaFromDeviceZip(devZip);
+                    if (item != null && seenAppIds.add(item.optInt("appId", 0))) {
+                        bundle.put(item);
+                    }
                 }
             }
-            proc.waitFor();
-            return bos.size() > 0 ? bos.toByteArray() : null;
+
+            // 2. Also read Zepp's watch-face Room SQLite DB (InstalledProductInfo table) for system apps without device.zip (e.g. 1049670 World Clock, 1047865 HRV)
+            importInstalledProductsFromZeppDb(bundle, seenAppIds);
+
+            if (bundle.length() > 0) {
+                Intent intent = new Intent(ACTION_IMPORT_APP_META_BUNDLE);
+                intent.setPackage("com.mc.amazfit1");
+                intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                intent.putExtra("meta_bundle_json", bundle.toString());
+                sendBroadcast(intent);
+                return bundle.length();
+            }
         } catch (Throwable ignored) {
-            return null;
         }
+        return 0;
+    }
+
+    private void importInstalledProductsFromZeppDb(JSONArray bundle, java.util.Set<Integer> seenAppIds) {
+        java.io.File tmpDb = new java.io.File(getCacheDir(), "zepp_wf_tmp.db");
+        java.io.File tmpWal = new java.io.File(getCacheDir(), "zepp_wf_tmp.db-wal");
+        java.io.File tmpShm = new java.io.File(getCacheDir(), "zepp_wf_tmp.db-shm");
+        android.database.sqlite.SQLiteDatabase db = null;
+        try {
+            byte[] dbBytes = readZeppRootFileBytes("databases/watch-face");
+            if (dbBytes == null || dbBytes.length < 1024) return;
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmpDb)) {
+                fos.write(dbBytes);
+            }
+            byte[] walBytes = readZeppRootFileBytes("databases/watch-face-wal");
+            if (walBytes != null && walBytes.length > 0) {
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmpWal)) {
+                    fos.write(walBytes);
+                }
+            } else if (tmpWal.exists()) {
+                tmpWal.delete();
+            }
+            byte[] shmBytes = readZeppRootFileBytes("databases/watch-face-shm");
+            if (shmBytes != null && shmBytes.length > 0) {
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmpShm)) {
+                    fos.write(shmBytes);
+                }
+            } else if (tmpShm.exists()) {
+                tmpShm.delete();
+            }
+            db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                    tmpDb.getAbsolutePath(), null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY);
+            android.database.Cursor c = db.rawQuery(
+                    "SELECT appId, name, brief_description, image FROM InstalledProductInfo WHERE appId > 0", null);
+            try {
+                while (c.moveToNext()) {
+                    int appId = c.getInt(0);
+                    String name = c.isNull(1) ? "" : c.getString(1).trim();
+                    String desc = c.isNull(2) ? "" : c.getString(2).trim();
+                    String img = c.isNull(3) ? "" : c.getString(3).trim();
+                    if (appId > 0 && (!name.isEmpty() || !img.isEmpty()) && seenAppIds.add(appId)) {
+                        JSONObject item = new JSONObject();
+                        item.put("appId", appId);
+                        item.put("name", name);
+                        item.put("desc", desc);
+                        item.put("iconUrl", img);
+                        bundle.put(item);
+                    }
+                }
+            } finally {
+                c.close();
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (db != null) {
+                try { db.close(); } catch (Throwable ignored) {}
+            }
+            if (tmpDb.exists()) tmpDb.delete();
+            if (tmpWal.exists()) tmpWal.delete();
+            if (tmpShm.exists()) tmpShm.delete();
+        }
+    }
+
+    private static byte[] readZeppRootFileBytes(String relPath) {
+        String[] roots = new String[]{
+                "/data/data/com.huami.watch.hmwatchmanager/",
+                "/data/user/0/com.huami.watch.hmwatchmanager/",
+                "/data_mirror/data_ce/null/0/com.huami.watch.hmwatchmanager/"
+        };
+        for (String root : roots) {
+            byte[] data = readRootFileBytes(root + relPath);
+            if (data != null && data.length > 0) {
+                return data;
+            }
+        }
+        return null;
+    }
+
+    private static byte[] runRootCommandBytes(String cmd, StringBuilder errOut) {
+        // CRITICAL: On Android 13-16 with KernelSU/Magisk App Data Isolation, apps run in an isolated
+        // mount namespace where other apps' /data/data/<pkg> is hidden unless --mount-master (-M/-mm) is used!
+        String[][] invocations = new String[][]{
+                {"su", "--mount-master", "-c", cmd},
+                {"/system/bin/su", "--mount-master", "-c", cmd},
+                {"su", "-mm", "-c", cmd},
+                {"su", "-c", cmd},
+                {"/system/bin/su", "-c", cmd}
+        };
+        for (String[] argv : invocations) {
+            try {
+                Process proc = Runtime.getRuntime().exec(argv);
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                try (InputStream is = proc.getInputStream()) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = is.read(buf)) > 0) {
+                        bos.write(buf, 0, n);
+                        if (bos.size() > 4 * 1024 * 1024) break;
+                    }
+                }
+                if (errOut != null) {
+                    try (InputStream es = proc.getErrorStream()) {
+                        byte[] buf = new byte[1024];
+                        int n = es.read(buf);
+                        if (n > 0 && errOut.length() == 0) {
+                            errOut.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                int rc = proc.waitFor();
+                if (rc == 0 && bos.size() > 0) {
+                    return bos.toByteArray();
+                }
+            } catch (Throwable t) {
+                if (errOut != null && errOut.length() == 0) {
+                    errOut.append(t.getMessage());
+                }
+            }
+        }
+        return null;
+    }
+
+    private static byte[] readRootFileBytes(String path) {
+        return runRootCommandBytes("cat '" + path + "'", null);
     }
 
     private static String extractAppTokenFromDump(String dump) {
         if (dump == null || dump.isEmpty()) return null;
-        // Pattern 1: XML <string name="...app_token...">VALUE</string>
-        java.util.regex.Matcher m1 = java.util.regex.Pattern
-                .compile("(?i)app_?token[^>]*>([^<\\s]{16,})<")
-                .matcher(dump);
-        if (m1.find()) return m1.group(1).trim();
-        // Pattern 2: JSON "app_token":"VALUE" or &quot;app_token&quot;:&quot;VALUE&quot;
-        java.util.regex.Matcher m2 = java.util.regex.Pattern
+        // Pattern 1 (Primary for Zepp MMKV JSON): "app_token":"VALUE" or &quot;app_token&quot;:&quot;VALUE&quot;
+        java.util.regex.Matcher mJson = java.util.regex.Pattern
                 .compile("(?i)(?:\"|&quot;)app_?token(?:\"|&quot;)\\s*:\\s*(?:\"|&quot;)([^\"&\\s]{16,})(?:\"|&quot;)")
                 .matcher(dump);
-        if (m2.find()) return m2.group(1).trim();
+        if (mJson.find()) return mJson.group(1).trim();
+        // Pattern 2 (Fallback for legacy XML): <string name="...app_token...">VALUE</string>
+        java.util.regex.Matcher mXml = java.util.regex.Pattern
+                .compile("(?i)<string[^>]*app_?token[^>]*>([^<\\s]{16,})</string>")
+                .matcher(dump);
+        if (mXml.find()) return mXml.group(1).trim();
         return null;
+    }
+
+    private static String extractUserIdFromDump(String dump) {
+        if (dump == null || dump.isEmpty()) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(?i)\"user_id\"\\s*:\\s*\"?([0-9]{5,})\"?")
+                .matcher(dump);
+        return m.find() ? m.group(1).trim() : null;
+    }
+
+    private static String extractMifitHostFromDump(String dump) {
+        if (dump == null || dump.isEmpty()) return null;
+        // Look for account regional CNAME like api-mifit-cn3.zepp.com / api-mifit-us2.zepp.com
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("api-mifit-[a-zA-Z0-9\\-]+\\.zepp\\.com")
+                .matcher(dump);
+        if (m.find()) return "https://" + m.group(0);
+        return "https://api-mifit.zepp.com";
     }
 
     private void testZeppTokenAndLookup() {
@@ -836,32 +1058,40 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        SharedPreferences prefs = getSafePrefs();
+        final String uid = prefs.getString(KEY_ZEPP_USER_ID, "");
+        final String apiHost = prefs.getString(KEY_ZEPP_API_HOST, "");
         saveAndSyncConfig();
         if (tvZeppTokenResult != null) {
             tvZeppTokenResult.setVisibility(View.VISIBLE);
-            tvZeppTokenResult.setText("⏳ 正在向官方 Zepp 商店查詢小程式名稱與縮圖...");
+            tvZeppTokenResult.setText("⏳ 正在向官方 Zepp 商店查詢小程式名稱與縮圖"
+                    + (apiHost.isEmpty() ? "" : (" (" + apiHost + ")")) + "...");
             tvZeppTokenResult.setTextColor(Color.parseColor("#4FC3F7"));
         }
         new Thread(new Runnable() {
             @Override
             public void run() {
                 final java.util.List<Integer> sampleIds = java.util.Arrays.asList(
-                        1049670, 1052426, 1047865, 1109730, 1109731, 1001129, 1000025);
+                        1049670, 1047865, 1109730, 1109731, 1001129, 1000025, 1116854);
                 final java.util.Map<Integer, ZeppAppMetadataManager.AppMeta> map =
-                        ZeppAppMetadataManager.queryZeppStoreBatch(sampleIds, token);
+                        ZeppAppMetadataManager.queryZeppStoreBatch(sampleIds, token, uid, apiHost);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         if (tvZeppTokenResult == null) return;
                         if (map.isEmpty()) {
-                            tvZeppTokenResult.setText("❌ 查詢無結果（可能 apptoken 已過期或區域不符）。重新登入 Zepp App 後再試一次即可。");
+                            String hint = uid.isEmpty()
+                                    ? "缺少 Zepp user_id，請先按上方「🔑 一鍵從 Zepp App 讀取 apptoken (Root)」自動取得 apptoken 與 userid。"
+                                    : "查詢無結果（可能 apptoken 已過期或輸入的是 BLE Auth Key 而非 208 字元 Zepp apptoken）。請按「一鍵讀取 (Root)」重新取得。";
+                            tvZeppTokenResult.setText("❌ " + hint);
                             tvZeppTokenResult.setTextColor(Color.parseColor("#FF8A80"));
                         } else {
-                            StringBuilder sb = new StringBuilder("✅ 成功查到 " + map.size() + " 個官方小程式：\n");
+                            StringBuilder sb = new StringBuilder("✅ 雲端查詢成功！共查到 " + map.size() + " 個官方小程式：\n");
                             for (ZeppAppMetadataManager.AppMeta m : map.values()) {
                                 sb.append("• ").append(m.appId).append(" → ").append(m.name)
                                         .append(m.iconUrl.isEmpty() ? "" : " [有縮圖]").append('\n');
                             }
+                            sb.append("重新進入 Notify「裝置 > 應用程式」即可看到完整名稱與圖示。");
                             tvZeppTokenResult.setText(sb.toString().trim());
                             tvZeppTokenResult.setTextColor(Color.parseColor("#81C784"));
                         }

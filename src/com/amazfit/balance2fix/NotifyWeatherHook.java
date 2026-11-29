@@ -59,6 +59,8 @@ public class NotifyWeatherHook {
     private static volatile String sHaToken = "";
     private static volatile String sHaFilter = "";
     private static volatile String sZeppAppToken = "";
+    private static volatile String sZeppUserId = "";
+    private static volatile String sZeppApiHost = "";
     private static volatile String sCustomAppNames = "";
     private static volatile int sAgpsFormatMode = 2; // 2 = EPO (0x8C/0x8D/0x8E, verified Balance 2 bitmask 0x000F1C00), 3 = 7d LTO (0x8B), 4 = 2d LTO
     private static volatile long sAgpsLastUpdateMs = 0L;
@@ -75,6 +77,8 @@ public class NotifyWeatherHook {
     private static volatile long sWatchAgpsCapMask = 0L;
     private static volatile long sLastProgressBroadcastMs = 0L;
     private static volatile long sLastCompletedAgpsTransferMs = 0L;
+    private static volatile long sAgpsHandshakeSeq = 0L;
+    private static volatile long sLastEndpoint42EventMs = 0L;
 
     private static final String PREF_MOD_WEATHER = "balance2_mod_enable_weather";
     private static final String PREF_MOD_AGPS = "balance2_mod_enable_agps";
@@ -85,6 +89,8 @@ public class NotifyWeatherHook {
     private static final String PREF_MOD_HA_TOKEN = "balance2_mod_ha_token";
     private static final String PREF_MOD_HA_FILTER = "balance2_mod_ha_filter";
     private static final String PREF_MOD_ZEPP_APP_TOKEN = "balance2_mod_zepp_app_token";
+    private static final String PREF_MOD_ZEPP_USER_ID = "balance2_mod_zepp_user_id";
+    private static final String PREF_MOD_ZEPP_API_HOST = "balance2_mod_zepp_api_host";
     private static final String PREF_MOD_CUSTOM_APP_NAMES = "balance2_mod_custom_app_names";
     private static final String PREF_MOD_AGPS_FORMAT = "balance2_mod_agps_format";
     private static final String PREF_AGPS_MIGRATED_EPO_V1 = "balance2_agps_migrated_epo_v1";
@@ -362,6 +368,8 @@ public class NotifyWeatherHook {
                 if (sp.contains(PREF_MOD_HA_TOKEN)) sHaToken = sp.getString(PREF_MOD_HA_TOKEN, "");
                 if (sp.contains(PREF_MOD_HA_FILTER)) sHaFilter = sp.getString(PREF_MOD_HA_FILTER, "");
                 if (sp.contains(PREF_MOD_ZEPP_APP_TOKEN)) sZeppAppToken = sp.getString(PREF_MOD_ZEPP_APP_TOKEN, "");
+                if (sp.contains(PREF_MOD_ZEPP_USER_ID)) sZeppUserId = sp.getString(PREF_MOD_ZEPP_USER_ID, "");
+                if (sp.contains(PREF_MOD_ZEPP_API_HOST)) sZeppApiHost = sp.getString(PREF_MOD_ZEPP_API_HOST, "");
                 if (sp.contains(PREF_MOD_CUSTOM_APP_NAMES)) sCustomAppNames = sp.getString(PREF_MOD_CUSTOM_APP_NAMES, "");
                 if (sp.contains(PREF_MOD_AGPS_FORMAT)) {
                     sAgpsFormatMode = sp.getInt(PREF_MOD_AGPS_FORMAT, 2);
@@ -415,6 +423,14 @@ public class NotifyWeatherHook {
                         String zt = xsp.getString(MainActivity.KEY_ZEPP_APP_TOKEN, "");
                         if (zt != null && !zt.isEmpty()) sZeppAppToken = zt;
                     }
+                    if (xsp.contains(MainActivity.KEY_ZEPP_USER_ID)) {
+                        String zu = xsp.getString(MainActivity.KEY_ZEPP_USER_ID, "");
+                        if (zu != null && !zu.isEmpty()) sZeppUserId = zu;
+                    }
+                    if (xsp.contains(MainActivity.KEY_ZEPP_API_HOST)) {
+                        String zh = xsp.getString(MainActivity.KEY_ZEPP_API_HOST, "");
+                        if (zh != null && !zh.isEmpty()) sZeppApiHost = zh;
+                    }
                     if (xsp.contains(MainActivity.KEY_CUSTOM_APP_NAMES)) {
                         String cn = xsp.getString(MainActivity.KEY_CUSTOM_APP_NAMES, "");
                         if (cn != null) sCustomAppNames = cn;
@@ -422,7 +438,7 @@ public class NotifyWeatherHook {
                 }
             } catch (Throwable ignored) {
             }
-            ZeppAppMetadataManager.updateConfig(sZeppAppToken, sCustomAppNames);
+            ZeppAppMetadataManager.updateConfig(sZeppAppToken, sZeppUserId, sZeppApiHost, sCustomAppNames);
             // 3. Also check Notify's Lyx7/Lux7 AGPS timestamp ("22d907dc-6606-4aac-ba8d-d6219402818e")
             Context appCtx = ctx != null ? ctx.getApplicationContext() : sAppContext;
             if (appCtx != null && cl != null) {
@@ -458,6 +474,8 @@ public class NotifyWeatherHook {
                 ed.putString(PREF_MOD_HA_TOKEN, sHaToken != null ? sHaToken : "");
                 ed.putString(PREF_MOD_HA_FILTER, sHaFilter != null ? sHaFilter : "");
                 ed.putString(PREF_MOD_ZEPP_APP_TOKEN, sZeppAppToken != null ? sZeppAppToken : "");
+                ed.putString(PREF_MOD_ZEPP_USER_ID, sZeppUserId != null ? sZeppUserId : "");
+                ed.putString(PREF_MOD_ZEPP_API_HOST, sZeppApiHost != null ? sZeppApiHost : "");
                 ed.putString(PREF_MOD_CUSTOM_APP_NAMES, sCustomAppNames != null ? sCustomAppNames : "");
                 ed.putInt(PREF_MOD_AGPS_FORMAT, sAgpsFormatMode);
                 if (sAgpsLastUpdateMs > 0L) ed.putLong(PREF_AGPS_LAST_UPDATE_MS, sAgpsLastUpdateMs);
@@ -553,11 +571,19 @@ public class NotifyWeatherHook {
                             String zt = intent.getStringExtra(MainActivity.KEY_ZEPP_APP_TOKEN);
                             sZeppAppToken = zt != null ? zt.trim() : "";
                         }
+                        if (intent.hasExtra(MainActivity.KEY_ZEPP_USER_ID)) {
+                            String zu = intent.getStringExtra(MainActivity.KEY_ZEPP_USER_ID);
+                            sZeppUserId = zu != null ? zu.trim() : "";
+                        }
+                        if (intent.hasExtra(MainActivity.KEY_ZEPP_API_HOST)) {
+                            String zh = intent.getStringExtra(MainActivity.KEY_ZEPP_API_HOST);
+                            sZeppApiHost = zh != null ? zh.trim() : "";
+                        }
                         if (intent.hasExtra(MainActivity.KEY_CUSTOM_APP_NAMES)) {
                             String cn = intent.getStringExtra(MainActivity.KEY_CUSTOM_APP_NAMES);
                             sCustomAppNames = cn != null ? cn : "";
                         }
-                        ZeppAppMetadataManager.updateConfig(sZeppAppToken, sCustomAppNames);
+                        ZeppAppMetadataManager.updateConfig(sZeppAppToken, sZeppUserId, sZeppApiHost, sCustomAppNames);
                         if (intent.hasExtra(MainActivity.KEY_AGPS_FORMAT)) {
                             int reqMode = intent.getIntExtra(MainActivity.KEY_AGPS_FORMAT, sAgpsFormatMode);
                             if (sWatchAgpsCapMask != 0L
@@ -593,6 +619,11 @@ public class NotifyWeatherHook {
                         } catch (Throwable t) {
                             logError("Failed to open BandSettingsActivity from broadcast", t);
                         }
+                    } else if (MainActivity.ACTION_IMPORT_APP_META_BUNDLE.equals(action)) {
+                        final String bundleJson = intent.getStringExtra("meta_bundle_json");
+                        if (bundleJson != null && !bundleJson.isEmpty()) {
+                            new Thread(() -> ZeppAppMetadataManager.importCompactMetaBundle(ctx, bundleJson), "Balance2Fix-ImportMeta").start();
+                        }
                     } else if (ACTION_AGPS_INTERNAL_PROGRESS.equals(action)) {
                         long upd = intent.getLongExtra(PREF_AGPS_LAST_UPDATE_MS, 0L);
                         long exp = intent.getLongExtra(PREF_AGPS_EXPIRE_MS, 0L);
@@ -610,6 +641,7 @@ public class NotifyWeatherHook {
             IntentFilter filter = new IntentFilter();
             filter.addAction(MainActivity.ACTION_UPDATE_CONFIG);
             filter.addAction(MainActivity.ACTION_REQUEST_STATUS);
+            filter.addAction(MainActivity.ACTION_IMPORT_APP_META_BUNDLE);
             filter.addAction("com.amazfit.balance2fix.OPEN_BAND_SETTINGS");
             filter.addAction(ACTION_AGPS_INTERNAL_PROGRESS);
             if (Build.VERSION.SDK_INT >= 33) {
@@ -2918,8 +2950,18 @@ public class NotifyWeatherHook {
                             byte[] data = (byte[]) param.args[2];
                             if (data == null || data.length == 0) return;
                             int cmd = data[0] & 0xFF;
+                            sLastEndpoint42EventMs = System.currentTimeMillis();
                             logInfo("[Ls6.f] Endpoint 0x42 packet: cmd=0x" + Integer.toHexString(cmd) + ", hex=" + bytesToHex(data));
-                            if (cmd == 0x06 && data.length >= 9) {
+                            if (cmd == 0x04) {
+                                int status = data.length > 1 ? (data[1] & 0xFF) : 0;
+                                if (status != 1) {
+                                    sLastAgpsInstallStatus = status == 0 ? 0xFD : status;
+                                    notifyAgpsProgress(sAppContext, cl, 0,
+                                            "❌ 手錶拒絕開始 AGPS 傳輸 (0x04 status=0x" + Integer.toHexString(status) + ")，請稍後重試",
+                                            true, false);
+                                    broadcastFirmwareKo(sAppContext, cl);
+                                }
+                            } else if (cmd == 0x06 && data.length >= 9) {
                                 sLastAgpsFlashProgressMs = System.currentTimeMillis();
                                 int totalBytes = (data[1] & 0xFF)
                                         | ((data[2] & 0xFF) << 8)
@@ -3333,6 +3375,10 @@ public class NotifyWeatherHook {
                     if (uihhMatchesDesiredMode(rawBytes, sAgpsFormatMode)) {
                         logInfo("[AGPS] Reusing valid UIHH cache (" + rawBytes.length + " bytes, mode=" + sAgpsFormatMode + ")");
                         writeAllBytes(uihBin, rawBytes);
+                        java.io.File agpsZip = new java.io.File(ctx.getCacheDir(), "agps.zip");
+                        if (!agpsZip.exists() || agpsZip.length() <= 32) {
+                            writeAllBytes(agpsZip, rawBytes);
+                        }
                         return uihBin;
                     } else {
                         logInfo("[AGPS] Cached agps.bin UIHH does NOT match desired mode=" + sAgpsFormatMode + " (stale 0x8B LTO cache?) -> re-downloading fresh EPO/LTO");
@@ -3396,10 +3442,15 @@ public class NotifyWeatherHook {
 
         java.io.File agpsBin = new java.io.File(ctx.getCacheDir(), "agps.bin");
         java.io.File uihBin = new java.io.File(ctx.getCacheDir(), "uih.bin");
+        java.io.File agpsZip = new java.io.File(ctx.getCacheDir(), "agps.zip");
 
         writeAllBytes(agpsBin, uihBytes);
         writeAllBytes(uihBin, uihBytes);
-        logInfo("[AGPS] Wrote UIHH container (" + uihBytes.length + " bytes, mode=" + mode + ") to " + uihBin.getAbsolutePath());
+        // CRITICAL: Notify v24.1.1 Ley.a() checks Lsv.e(ctx).exists() (= cacheDir/agps.zip) BEFORE calling Lsv.c()!
+        // Without agps.zip on disk, Ley.a() silently aborts with firmwareKO and the UI stalls forever at 12%.
+        writeAllBytes(agpsZip, zipBytes);
+        logInfo("[AGPS] Wrote UIHH container (" + uihBytes.length + " bytes, mode=" + mode + ") to " + uihBin.getAbsolutePath()
+                + " and agps.zip (" + zipBytes.length + " bytes)");
         return uihBin;
     }
 
@@ -3564,28 +3615,124 @@ public class NotifyWeatherHook {
 
             java.io.File uihFile = downloadAndPackAgpsUihFile(ctx, cl, mode);
             int kb = (int) (uihFile.length() / 1024L);
+
+            // Pre-flight check: verify watch BLE connection & Endpoint 0x42 readiness, and boost BLE priority BEFORE sending [0x03, len]
+            Object bleMgr = getBleManagerInstance(cl);
+            boolean bleReady = false;
+            boolean ep42Ready = false;
+            if (bleMgr != null) {
+                try {
+                    bleReady = Boolean.TRUE.equals(HookBridge.getObjectField(bleMgr, "w"));
+                } catch (Throwable ignored) {
+                    try {
+                        bleReady = Boolean.TRUE.equals(HookBridge.callMethod(bleMgr, "h0"));
+                    } catch (Throwable ignored2) {
+                    }
+                }
+                try {
+                    Object m20 = HookBridge.getObjectField(bleMgr, "t");
+                    if (m20 != null && hasMethod(m20.getClass(), "e", int.class)) {
+                        Object ok = HookBridge.callMethod(m20, "e", 0x42);
+                        ep42Ready = (ok instanceof Boolean) && (Boolean) ok;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!bleReady) {
+                logInfo("[OneClickAGPS] Aborting before Endpoint 0x42 handshake: watch BLE not connected (bleMgr=" + (bleMgr != null) + ")");
+                notifyAgpsProgress(ctx, cl, 0, "❌ 手錶尚未連線，請確認 Notify 已連上手錶後再試", true, false);
+                return;
+            }
+            boostBlePriorityHigh(bleMgr);
+            logInfo("[OneClickAGPS] Pre-flight OK: bleReady=" + bleReady + ", ep42Ready=" + ep42Ready + ", uihKB=" + kb);
+
             notifyAgpsProgress(ctx, cl, 12, "📦 星曆封裝完成 (" + kb + " KB)，正在啟動手錶藍牙傳輸...", false, true);
 
             Class<?> genericFpClass = findClassSafe(cl, "com.mc.miband1.GenericFileProvider");
-            android.net.Uri fileUri = (genericFpClass != null && hasMethod(genericFpClass, "c", Context.class, java.io.File.class))
+            final android.net.Uri fileUri = (genericFpClass != null && hasMethod(genericFpClass, "c", Context.class, java.io.File.class))
                     ? (android.net.Uri) HookBridge.callStaticMethod(genericFpClass, "c", ctx.getApplicationContext(), uihFile)
                     : android.net.Uri.fromFile(uihFile);
 
-            boolean dispatched = dispatchNotifyInternalIntent(ctx, cl,
-                    ACTION_NOTIFY_DO_AGPS_UUID, "com.mc.miband.doAgpsUpdate",
-                    "4436627f-408a-43f1-a12b-983c5b501c01", "4436627f-408a-43f1-a12b-983c5b501c01",
-                    (mode == 2) ? 2 : 3, fileUri);
-            if (!dispatched) {
-                Intent fallback = new Intent(ACTION_NOTIFY_DO_AGPS_UUID);
-                fallback.setPackage(TARGET_PACKAGE);
-                fallback.putExtra("firmwareFile", fileUri);
-                fallback.putExtra("4436627f-408a-43f1-a12b-983c5b501c01", (mode == 2) ? 2 : 3);
-                ctx.sendBroadcast(fallback);
-                logInfo("[OneClickAGPS] Dispatched AGPS update UUID via standard broadcast fallback");
-            }
+            final int agpsTypeExtra = (mode == 2) ? 2 : 3;
+            final long handshakeSeq = ++sAgpsHandshakeSeq;
+            final long dispatchMark = System.currentTimeMillis();
+            sLastAgpsInstallStatus = -1;
+
+            dispatchAgpsStartIntent(ctx, cl, agpsTypeExtra, fileUri);
+
+            // Handshake watchdog: if Endpoint 0x42 [0x03, len] gets no response within 6s (stalled at 12%),
+            // boost BLE priority and retry ONCE; if still no response after another 10s, fail cleanly instead of hanging at 12%.
+            final Context finalCtx = ctx;
+            final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            mainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (sAgpsHandshakeSeq != handshakeSeq) return;
+                    if (sAgpsTransferStartMs >= dispatchMark || sLastEndpoint42EventMs >= dispatchMark || sLastAgpsInstallStatus != -1) {
+                        return;
+                    }
+                    logInfo("[OneClickAGPS] Endpoint 0x42 handshake stalled at 12% (>6s) -> boosting BLE & retrying once");
+                    notifyAgpsProgress(finalCtx, cl, 12, "🔄 手錶尚未回應 AGPS 握手，自動重試連線中...", false, true);
+                    boostBlePriorityHigh(getBleManagerInstance(cl));
+                    dispatchAgpsStartIntent(finalCtx, cl, agpsTypeExtra, fileUri);
+
+                    mainHandler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (sAgpsHandshakeSeq != handshakeSeq) return;
+                            if (sAgpsTransferStartMs >= dispatchMark || sLastEndpoint42EventMs >= dispatchMark || sLastAgpsInstallStatus != -1) {
+                                return;
+                            }
+                            logInfo("[OneClickAGPS] Endpoint 0x42 handshake still silent after retry (>16s) -> failing cleanly");
+                            sLastAgpsInstallStatus = 0xFC;
+                            notifyAgpsProgress(finalCtx, cl, 0, "❌ 手錶無回應 AGPS 握手 (Endpoint 0x42 超時)，請喚醒手錶螢幕後重試", true, false);
+                            broadcastFirmwareKo(finalCtx, cl);
+                        }
+                    }, 10000L);
+                }
+            }, 6000L);
         } catch (Throwable t) {
             logError("[OneClickAGPS] Failed to download/start AGPS update", t);
             notifyAgpsProgress(ctx, cl, 0, "❌ 下載或封裝 AGPS 失敗: " + t.getMessage(), true, false);
+        }
+    }
+
+    private static void boostBlePriorityHigh(Object bleMgr) {
+        if (bleMgr == null) return;
+        try {
+            for (String cdField : new String[]{"F1", "D1"}) {
+                try {
+                    HookBridge.setLongField(bleMgr, cdField, 0L);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (hasMethod(bleMgr.getClass(), "S0", int.class, boolean.class)) {
+                HookBridge.callMethod(bleMgr, "S0", 1, false);
+            } else if (hasMethod(bleMgr.getClass(), "V0", int.class, boolean.class)) {
+                HookBridge.callMethod(bleMgr, "V0", 1, false);
+            } else {
+                android.bluetooth.BluetoothGatt gatt = getBluetoothGattFromBleManager(bleMgr);
+                if (gatt != null) {
+                    gatt.requestConnectionPriority(android.bluetooth.BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void dispatchAgpsStartIntent(Context ctx, ClassLoader cl, int agpsTypeExtra, android.net.Uri fileUri) {
+        boolean dispatched = dispatchNotifyInternalIntent(ctx, cl,
+                ACTION_NOTIFY_DO_AGPS_UUID, "com.mc.miband.doAgpsUpdate",
+                "4436627f-408a-43f1-a12b-983c5b501c01", "4436627f-408a-43f1-a12b-983c5b501c01",
+                agpsTypeExtra, fileUri);
+        if (!dispatched) {
+            Intent fallback = new Intent(ACTION_NOTIFY_DO_AGPS_UUID);
+            fallback.setPackage(TARGET_PACKAGE);
+            fallback.putExtra("firmwareFile", fileUri);
+            fallback.putExtra("4436627f-408a-43f1-a12b-983c5b501c01", agpsTypeExtra);
+            ctx.sendBroadcast(fallback);
+            logInfo("[OneClickAGPS] Dispatched AGPS update UUID via standard broadcast fallback");
         }
     }
 
@@ -4920,6 +5067,8 @@ public class NotifyWeatherHook {
     private static volatile boolean sVoipCallAnswered = false;
     private static volatile boolean sAnsweredFromWatch = false;
     private static volatile boolean sOtherBtHeadsetClaimedAudio = false;
+    private static volatile boolean sWatchWasActiveHfpAtRingingStart = false;
+    private static volatile boolean sOtherBtConnectedAtRingingStart = false;
     private static volatile boolean sVoipVirtualScoStarted = false;
     private static volatile boolean sForceScoApplied = false;
     private static volatile String sCurrentVoipPackage = null;
@@ -5046,7 +5195,14 @@ public class NotifyWeatherHook {
                         Context ctx = (Context) param.args[0];
                         String caller = (String) param.args[1];
                         String pkg = (String) param.args[2];
+                        // Do NOT wipe active call ownership if a VoIP call is already answered & in communication
+                        if (sVoipCallAnswered && isPhoneInVoipCommunication(ctx)) {
+                            logInfo("[VoipFix] Ignoring duplicate " + yf0Class.getSimpleName() + ".t during active VoIP call (answeredFromWatch="
+                                    + sAnsweredFromWatch + ", otherBtClaimed=" + sOtherBtHeadsetClaimedAudio + ")");
+                            return;
+                        }
                         sLastVoipRingingStartMs = System.currentTimeMillis();
+                        sLastVoipAnsweredMs = 0L;
                         sVoipCallAnswered = false;
                         sAnsweredFromWatch = false;
                         sOtherBtHeadsetClaimedAudio = false;
@@ -5058,8 +5214,11 @@ public class NotifyWeatherHook {
                             registerVoipAudioAndHfpMonitorIfNeeded(ctx.getApplicationContext(), cl);
                             ensureBluetoothHeadsetProxy(ctx.getApplicationContext());
                         }
+                        sWatchWasActiveHfpAtRingingStart = isWatchCurrentActiveHfpDevice(ctx, cl);
+                        sOtherBtConnectedAtRingingStart = hasOtherConnectedBluetoothHeadset(ctx, cl);
                         logInfo("[VoipFix] Incoming VoIP call detected via " + yf0Class.getSimpleName() + ".t: pkg=" + pkg + ", caller=" + caller
-                                + ", otherBtHeadsetConnected=" + hasOtherConnectedBluetoothHeadset(ctx, cl));
+                                + ", otherBtHeadsetConnected=" + sOtherBtConnectedAtRingingStart
+                                + ", watchWasActiveHfp=" + sWatchWasActiveHfpAtRingingStart);
                     }
                 });
             }
@@ -5172,19 +5331,26 @@ public class NotifyWeatherHook {
 
                         long now = System.currentTimeMillis();
                         boolean inComm = isPhoneInVoipCommunication(ctx);
+                        boolean nonWatchCommActive = isNonWatchBtCommunicationActive(ctx, cl);
+                        if (nonWatchCommActive && !sAnsweredFromWatch) {
+                            sOtherBtHeadsetClaimedAudio = true;
+                        }
                         boolean watchIsActiveHfp = isWatchCurrentActiveHfpDevice(ctx, cl);
-                        boolean recentWatchSco = (now - sLastHfpScoActiveMs) < 4500L;
-                        boolean recentWatchHfpActive = (now - sLastWatchHfpActiveMs) < 4500L;
+                        boolean freshWatchSco = sLastHfpScoActiveMs > sLastVoipRingingStartMs && (now - sLastHfpScoActiveMs) < 4500L;
+                        boolean freshWatchHfpActive = sLastWatchHfpActiveMs > sLastVoipRingingStartMs && (now - sLastWatchHfpActiveMs) < 4500L;
+                        boolean hasOtherBt = hasOtherConnectedBluetoothHeadset(ctx, cl);
 
-                        if (watchIsActiveHfp || recentWatchSco || recentWatchHfpActive) {
+                        // NEVER let passive watchIsActiveHfp steal audio when another BT headset is connected or already claimed audio!
+                        if (!sOtherBtHeadsetClaimedAudio && !nonWatchCommActive
+                                && (freshWatchSco || freshWatchHfpActive || (!hasOtherBt && watchIsActiveHfp))) {
                             sAnsweredFromWatch = true;
-                            sOtherBtHeadsetClaimedAudio = false;
                             if (sLastWatchHfpActiveMs == 0L) sLastWatchHfpActiveMs = now;
                         }
 
                         if (sVoipCallAnswered || inComm || sAnsweredFromWatch) {
                             logInfo("[VoipFix] BLOCKED false Lyf0.w (Reject Call) during active/answered VoIP call! (answered="
                                     + sVoipCallAnswered + ", inComm=" + inComm + ", answeredFromWatch=" + sAnsweredFromWatch
+                                    + ", otherBtClaimed=" + sOtherBtHeadsetClaimedAudio
                                     + ", watchActiveHfp=" + watchIsActiveHfp + ")");
                             sVoipCallAnswered = true;
                             if (sLastVoipAnsweredMs == 0L) sLastVoipAnsweredMs = now;
@@ -5197,7 +5363,7 @@ public class NotifyWeatherHook {
 
                         // Delay VoIP reject by 650ms to distinguish between:
                         // (A) User tapped Green Answer on watch -> HFP ATA sets activeDevice=watch & answers call within ~500ms, while BLE 05 01 dismisses overlay
-                        // (B) User answered on phone screen -> MODE_IN_COMMUNICATION starts within ~500ms (do NOT hang up and do NOT route to watch)
+                        // (B) User answered on phone screen / earbuds -> MODE_IN_COMMUNICATION starts within ~500ms (do NOT hang up and do NOT route to watch)
                         // (C) User genuinely tapped Red Hangup on watch -> call is still ringing after 650ms with no watch HFP active / no MODE_IN_COMMUNICATION
                         final android.app.PendingIntent declinePi = getOrExtractVoipIntent(cl, false);
                         logInfo("[VoipFix] Intercepted Lyf0.w during VoIP ringing; deferring 650ms to distinguish Watch Answer vs Genuine Hangup...");
@@ -5206,19 +5372,23 @@ public class NotifyWeatherHook {
                         getVoipHandler().postDelayed(() -> {
                             try {
                                 long checkNow = System.currentTimeMillis();
-                                boolean watchActiveNow = isWatchCurrentActiveHfpDevice(ctx, cl)
-                                        || (checkNow - sLastHfpScoActiveMs) < 4500L
-                                        || (checkNow - sLastWatchHfpActiveMs) < 4500L;
-                                if (watchActiveNow) {
+                                boolean nonWatchNow = isNonWatchBtCommunicationActive(ctx, cl);
+                                if (nonWatchNow && !sAnsweredFromWatch) {
+                                    sOtherBtHeadsetClaimedAudio = true;
+                                }
+                                boolean freshWatchNow = (sLastHfpScoActiveMs > sLastVoipRingingStartMs && (checkNow - sLastHfpScoActiveMs) < 4500L)
+                                        || (sLastWatchHfpActiveMs > sLastVoipRingingStartMs && (checkNow - sLastWatchHfpActiveMs) < 4500L)
+                                        || (!hasOtherConnectedBluetoothHeadset(ctx, cl) && isWatchCurrentActiveHfpDevice(ctx, cl));
+                                if (!sOtherBtHeadsetClaimedAudio && !nonWatchNow && freshWatchNow) {
                                     sAnsweredFromWatch = true;
-                                    sOtherBtHeadsetClaimedAudio = false;
                                 }
                                 boolean answeredNow = sVoipCallAnswered
                                         || isPhoneInVoipCommunication(ctx)
                                         || sAnsweredFromWatch;
                                 if (answeredNow) {
                                     logInfo("[VoipFix] 650ms check: VoIP call WAS ANSWERED! Aborting reject. (answeredFromWatch="
-                                            + sAnsweredFromWatch + ", watchActiveNow=" + watchActiveNow + ")");
+                                            + sAnsweredFromWatch + ", freshWatchNow=" + freshWatchNow
+                                            + ", otherBtClaimed=" + sOtherBtHeadsetClaimedAudio + ")");
                                     sVoipCallAnswered = true;
                                     if (sLastVoipAnsweredMs == 0L) sLastVoipAnsweredMs = checkNow;
                                     if (shouldRouteVoipToWatch(ctx, cl)) {
@@ -5628,25 +5798,122 @@ public class NotifyWeatherHook {
         return false;
     }
 
+    private static boolean isAudioDeviceWatch(Context ctx, ClassLoader cl, android.media.AudioDeviceInfo info) {
+        if (info == null) return false;
+        try {
+            String watchMac = getConfiguredWatchMac(ctx, cl);
+            CharSequence prod = info.getProductName();
+            String pName = prod != null ? prod.toString().toLowerCase(Locale.ROOT) : "";
+            String addr = "";
+            try {
+                addr = info.getAddress() != null ? info.getAddress() : "";
+            } catch (Throwable ignored) {
+            }
+            return pName.contains("balance") || pName.contains("amazfit") || pName.contains("zepp")
+                    || (watchMac != null && !watchMac.isEmpty() && watchMac.equalsIgnoreCase(addr));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isExternalHeadsetAudioDeviceType(int type) {
+        return type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                || type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET
+                || type == android.media.AudioDeviceInfo.TYPE_HEARING_AID
+                || type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET
+                || type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET;
+    }
+
+    /**
+     * Checks whether Android's active communication device is ALREADY a non-watch headset/earbuds
+     * (Classic BT SCO, LE Audio BLE headset, Hearing Aid, or wired/USB headset).
+     */
+    private static boolean isNonWatchBtCommunicationActive(Context ctx, ClassLoader cl) {
+        if (Build.VERSION.SDK_INT < 31 || ctx == null) return false;
+        try {
+            android.media.AudioManager am = (android.media.AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return false;
+            android.media.AudioDeviceInfo cur = am.getCommunicationDevice();
+            if (cur != null && isExternalHeadsetAudioDeviceType(cur.getType()) && !isAudioDeviceWatch(ctx, cl, cur)) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     /**
      * Strict decision check: ONLY route VoIP audio to the watch if the call was explicitly
-     * answered from the watch (HFP ATA set watch active device, or watch opened HFP SCO, or BLE Answer),
-     * AND another Bluetooth headset/earbuds has not claimed the audio!
+     * answered from the watch (HFP ATA set watch active device during ringing, or watch opened HFP SCO,
+     * or BLE Answer), AND another Bluetooth/wired headset has NOT claimed the audio!
+     *
+     * CRITICAL: Never treat passive {@link #isWatchCurrentActiveHfpDevice} as watch-answer when another
+     * Bluetooth headset (Classic HFP or LE Audio) is connected, otherwise answering on earbuds will be
+     * hijacked by the watch!
      */
     private static boolean shouldRouteVoipToWatch(Context ctx, ClassLoader cl) {
         if (sOtherBtHeadsetClaimedAudio) {
             return false;
         }
+        if (isNonWatchBtCommunicationActive(ctx, cl)) {
+            if (!sAnsweredFromWatch) {
+                sOtherBtHeadsetClaimedAudio = true;
+                return false;
+            }
+        }
         if (sAnsweredFromWatch) {
             return true;
         }
         long now = System.currentTimeMillis();
-        if ((now - sLastWatchHfpActiveMs) < 4500L || (now - sLastHfpScoActiveMs) < 4500L
-                || isWatchCurrentActiveHfpDevice(ctx, cl)) {
+        boolean freshWatchEvent = (sLastWatchHfpActiveMs > sLastVoipRingingStartMs && (now - sLastWatchHfpActiveMs) < 4500L)
+                || (sLastHfpScoActiveMs > sLastVoipRingingStartMs && (now - sLastHfpScoActiveMs) < 4500L);
+        if (freshWatchEvent) {
+            sAnsweredFromWatch = true;
+            return true;
+        }
+        // Only fall back to passive active HFP device check when NO other Bluetooth headset is connected at all
+        if (!hasOtherConnectedBluetoothHeadset(ctx, cl) && isWatchCurrentActiveHfpDevice(ctx, cl)) {
             sAnsweredFromWatch = true;
             return true;
         }
         return false;
+    }
+
+    private static void yieldAudioToNonWatchHeadset(Context ctx, String reason) {
+        sOtherBtHeadsetClaimedAudio = true;
+        sAnsweredFromWatch = false;
+        sLastWatchHfpActiveMs = 0L;
+        sLastHfpScoActiveMs = 0L;
+        // Immediately cancel any pending delayed routeVoipAudioToWatch (+350/+850/+1600/+2800ms) tasks!
+        if (sVoipHandler != null) {
+            sVoipHandler.removeCallbacksAndMessages(null);
+        }
+        if (sVoipVirtualScoStarted || sForceScoApplied) {
+            logInfo("[VoipFix] Releasing watch SCO/forceSco immediately to yield to non-watch headset (" + reason + ")");
+            if (sForceScoApplied) {
+                setHeadsetForceScoAudio(false);
+            }
+            if (sVoipVirtualScoStarted && ctx != null) {
+                sVoipVirtualScoStarted = false;
+                try {
+                    android.media.AudioManager am = (android.media.AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                    if (am != null) {
+                        try {
+                            am.stopBluetoothSco();
+                            am.setBluetoothScoOn(false);
+                        } catch (Throwable ignored) {
+                        }
+                        if (Build.VERSION.SDK_INT >= 31) {
+                            try {
+                                am.clearCommunicationDevice();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     private static synchronized void registerVoipAudioAndHfpMonitorIfNeeded(final Context ctx, final ClassLoader cl) {
@@ -5681,12 +5948,20 @@ public class NotifyWeatherHook {
                         if (state == android.bluetooth.BluetoothHeadset.STATE_AUDIO_CONNECTING
                                 || state == android.bluetooth.BluetoothHeadset.STATE_AUDIO_CONNECTED) {
                             if (isWatchDev) {
-                                sLastHfpScoActiveMs = now;
-                                sLastWatchHfpActiveMs = now;
-                                if (isWithinVoipWindow()) {
+                                boolean nonWatchCommNow = isNonWatchBtCommunicationActive(ctx, cl);
+                                boolean alreadyAnsweredElsewhere = (sVoipCallAnswered || isPhoneInVoipCommunication(ctx)) && !sAnsweredFromWatch;
+                                if (sOtherBtHeadsetClaimedAudio || nonWatchCommNow || alreadyAnsweredElsewhere) {
+                                    logInfo("[VoipFix] Ignoring watch HFP SCO (" + state + ") because call is already owned by non-watch headset/phone (otherBtClaimed="
+                                            + sOtherBtHeadsetClaimedAudio + ", nonWatchComm=" + nonWatchCommNow
+                                            + ", answeredElsewhere=" + alreadyAnsweredElsewhere + ")");
+                                } else if (isWithinVoipWindow()) {
+                                    sLastHfpScoActiveMs = now;
+                                    sLastWatchHfpActiveMs = now;
                                     sAnsweredFromWatch = true;
-                                    sOtherBtHeadsetClaimedAudio = false;
                                     getVoipHandler().postDelayed(() -> {
+                                        if (sOtherBtHeadsetClaimedAudio || isNonWatchBtCommunicationActive(ctx, cl)) {
+                                            return;
+                                        }
                                         if (isWithinVoipWindow() && !sVoipCallAnswered && !isPhoneInVoipCommunication(ctx)) {
                                             logInfo("[VoipFix] Watch opened HFP SCO while VoIP still ringing -> firing Answer PendingIntent!");
                                             answerVoipCallAndRouteToWatch(ctx, cl, "WATCH_HFP_SCO_CONNECTING");
@@ -5699,40 +5974,58 @@ public class NotifyWeatherHook {
                                 }
                             } else if (dev != null && isWithinVoipWindow()) {
                                 // Another Bluetooth headset/earbuds actively opened SCO audio!
-                                // Only yield if watch didn't just initiate ATA within the last 2.5s
-                                if (!sAnsweredFromWatch || (now - sLastWatchHfpActiveMs) > 2500L) {
+                                // Ignore LINE's brief pre-ringing SCO probe (<1.2s after ringing start while not yet in-call),
+                                // otherwise immediately yield and lock earbuds priority.
+                                boolean isPreRingingProbe = !sVoipCallAnswered && !isPhoneInVoipCommunication(ctx)
+                                        && (now - sLastVoipRingingStartMs) <= 1200L;
+                                if (isPreRingingProbe) {
+                                    logInfo("[VoipFix] Non-watch headset (" + dev.getName() + ") brief pre-ringing SCO probe (not latching yet)");
+                                } else if (!sAnsweredFromWatch || (now - sLastWatchHfpActiveMs) > 2500L) {
                                     logInfo("[VoipFix] Non-watch Bluetooth headset (" + dev.getName() + ") connected SCO audio -> giving priority to Bluetooth headset!");
-                                    sOtherBtHeadsetClaimedAudio = true;
-                                    sAnsweredFromWatch = false;
+                                    yieldAudioToNonWatchHeadset(ctx, "HFP SCO on " + dev.getName());
                                 }
                             }
                         }
-                    } else if ("android.bluetooth.headset.profile.action.ACTIVE_DEVICE_CHANGED".equals(action)) {
-                        logInfo("[VoipFix] HFP ACTION_ACTIVE_DEVICE_CHANGED -> device="
+                    } else if ("android.bluetooth.headset.profile.action.ACTIVE_DEVICE_CHANGED".equals(action)
+                            || "android.bluetooth.action.LE_AUDIO_ACTIVE_DEVICE_CHANGED".equals(action)) {
+                        boolean isLeAudioAction = "android.bluetooth.action.LE_AUDIO_ACTIVE_DEVICE_CHANGED".equals(action);
+                        logInfo("[VoipFix] " + (isLeAudioAction ? "LE_AUDIO" : "HFP") + " ACTIVE_DEVICE_CHANGED -> device="
                                 + (dev != null ? dev.getAddress() + "/" + dev.getName() : "null")
                                 + ", isWatch=" + isWatchDev + ", withinVoip=" + isWithinVoipWindow()
-                                + ", answeredFromWatch=" + sAnsweredFromWatch);
+                                + ", answeredFromWatch=" + sAnsweredFromWatch
+                                + ", voipAnswered=" + sVoipCallAnswered
+                                + ", otherBtClaimed=" + sOtherBtHeadsetClaimedAudio);
                         if (isWithinVoipWindow()) {
-                            if (isWatchDev) {
-                                // Watch became active HFP device during VoIP ringing -> Watch sent HFP ATA (Green Answer)!
-                                sLastWatchHfpActiveMs = now;
-                                sAnsweredFromWatch = true;
-                                sOtherBtHeadsetClaimedAudio = false;
-                                setHeadsetForceScoAudio(true);
-                                // Wait briefly for BluetoothInCallService.answerCall() to put LINE into MODE_IN_COMMUNICATION,
-                                // then open/keep SCO on watch (and defend against Xiaomi's 600ms isWearableWatchDeviceSetActive timer!)
-                                routeVoipAudioToWatch(ctx, cl, "WATCH_HFP_ACTIVE_DEVICE_CHANGED(ATA)");
-                            } else if (sAnsweredFromWatch && (now - sLastWatchHfpActiveMs) < 5000L) {
+                            if (isWatchDev && !isLeAudioAction) {
+                                boolean inCommNow = isPhoneInVoipCommunication(ctx);
+                                boolean nonWatchCommNow = isNonWatchBtCommunicationActive(ctx, cl);
+                                boolean alreadyOwnedByOther = sOtherBtHeadsetClaimedAudio || nonWatchCommNow
+                                        || ((sVoipCallAnswered || inCommNow) && !sAnsweredFromWatch);
+                                if (alreadyOwnedByOther) {
+                                    // Do NOT hijack audio from earbuds/phone once answered or claimed by another headset!
+                                    logInfo("[VoipFix] Ignoring WATCH ACTIVE_DEVICE_CHANGED because call is owned by earbuds/phone (otherBtClaimed="
+                                            + sOtherBtHeadsetClaimedAudio + ", nonWatchComm=" + nonWatchCommNow
+                                            + ", voipAnswered=" + sVoipCallAnswered + ", inComm=" + inCommNow + ")");
+                                } else {
+                                    // Watch became active HFP device during VoIP ringing -> Watch sent HFP ATA (Green Answer)!
+                                    sLastWatchHfpActiveMs = now;
+                                    sAnsweredFromWatch = true;
+                                    setHeadsetForceScoAudio(true);
+                                    // Wait briefly for BluetoothInCallService.answerCall() to put LINE into MODE_IN_COMMUNICATION,
+                                    // then open/keep SCO on watch (and defend against Xiaomi's 600ms isWearableWatchDeviceSetActive timer!)
+                                    routeVoipAudioToWatch(ctx, cl, "WATCH_HFP_ACTIVE_DEVICE_CHANGED(ATA)");
+                                }
+                            } else if (sAnsweredFromWatch && (now - sLastWatchHfpActiveMs) < 5000L && dev == null) {
                                 // Xiaomi HyperOS HeadsetStateMachine 600ms timer (isWearableWatchDeviceSetActive) kicked watch off
-                                // mActiveDevice before LINE finished transitioning to ACTIVE! Defend Watch Answer route!
-                                logInfo("[VoipFix] Detected HyperOS kicking watch off mActiveDevice -> "
-                                        + (dev != null ? dev.getName() : "null")
-                                        + " right after Watch Answer! Re-asserting watch audio route...");
+                                // mActiveDevice -> null before LINE finished transitioning to ACTIVE! Defend Watch Answer route!
+                                logInfo("[VoipFix] Detected HyperOS kicking watch off mActiveDevice -> null right after Watch Answer! Re-asserting watch audio route...");
                                 routeVoipAudioToWatch(ctx, cl, "Defend against HyperOS 600ms watch deactivation");
-                            } else if (dev != null) {
-                                // User answered on earbuds or switched active HFP device to earbuds
-                                sOtherBtHeadsetClaimedAudio = true;
-                                sAnsweredFromWatch = false;
+                            } else if (dev != null && !isWatchDev) {
+                                // User answered on earbuds (Classic HFP or LE Audio) or switched active device to earbuds
+                                if (!sAnsweredFromWatch || (now - sLastWatchHfpActiveMs) > 2500L) {
+                                    logInfo("[VoipFix] Non-watch headset (" + dev.getName() + ") became active device -> locking earbuds priority!");
+                                    yieldAudioToNonWatchHeadset(ctx, "ACTIVE_DEVICE_CHANGED to " + dev.getName());
+                                }
                             }
                         }
                     } else if (android.bluetooth.BluetoothHeadset.ACTION_VENDOR_SPECIFIC_HEADSET_EVENT.equals(action)) {
@@ -5747,16 +6040,45 @@ public class NotifyWeatherHook {
             filter.addAction(android.bluetooth.BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED);
             filter.addAction(android.bluetooth.BluetoothHeadset.ACTION_VENDOR_SPECIFIC_HEADSET_EVENT);
             filter.addAction("android.bluetooth.headset.profile.action.ACTIVE_DEVICE_CHANGED");
+            filter.addAction("android.bluetooth.action.LE_AUDIO_ACTIVE_DEVICE_CHANGED");
             if (Build.VERSION.SDK_INT >= 33) {
                 ctx.registerReceiver(hfpReceiver, filter, Context.RECEIVER_EXPORTED);
             } else {
                 ctx.registerReceiver(hfpReceiver, filter);
             }
 
-            // 2. Register AudioManager OnModeChangedListener (Android 12+ / API 31+)
+            // 2. Register AudioManager OnModeChangedListener & OnCommunicationDeviceChangedListener (Android 12+ / API 31+)
             if (Build.VERSION.SDK_INT >= 31) {
                 android.media.AudioManager am = (android.media.AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
                 if (am != null) {
+                    try {
+                        am.addOnCommunicationDeviceChangedListener(ctx.getMainExecutor(), new android.media.AudioManager.OnCommunicationDeviceChangedListener() {
+                            @Override
+                            public void onCommunicationDeviceChanged(android.media.AudioDeviceInfo device) {
+                                if (!isVoipCallFixEnabled(cl)) return;
+                                if (!isWithinVoipWindow()) return;
+                                boolean isWatch = isAudioDeviceWatch(ctx, cl, device);
+                                boolean isOtherHeadset = device != null && isExternalHeadsetAudioDeviceType(device.getType()) && !isWatch;
+                                logInfo("[VoipFix] CommunicationDevice changed -> "
+                                        + (device != null ? (device.getType() + ":" + device.getProductName()) : "null")
+                                        + " (isWatch=" + isWatch + ", isOtherHeadset=" + isOtherHeadset
+                                        + ", answeredFromWatch=" + sAnsweredFromWatch
+                                        + ", inComm=" + isPhoneInVoipCommunication(ctx) + ")");
+                                long now = System.currentTimeMillis();
+                                boolean inCommNow = isPhoneInVoipCommunication(ctx);
+                                boolean isPreRingingProbe = !sVoipCallAnswered && !inCommNow
+                                        && (now - sLastVoipRingingStartMs) <= 1200L;
+                                if (isOtherHeadset && !isPreRingingProbe
+                                        && (!sAnsweredFromWatch || (now - sLastWatchHfpActiveMs) > 2500L)) {
+                                    // Non-watch earbuds/headset (Classic SCO or LE Audio) actively became the communication device!
+                                    yieldAudioToNonWatchHeadset(ctx, "CommunicationDevice=" + device.getProductName());
+                                }
+                            }
+                        });
+                    } catch (Throwable t) {
+                        logInfo("[VoipFix] OnCommunicationDeviceChangedListener unavailable: " + t.getMessage());
+                    }
+
                     am.addOnModeChangedListener(ctx.getMainExecutor(), new android.media.AudioManager.OnModeChangedListener() {
                         @Override
                         public void onModeChanged(int mode) {
@@ -5764,6 +6086,7 @@ public class NotifyWeatherHook {
                             logInfo("[VoipFix] AudioManager mode changed -> " + mode
                                     + " (withinVoip=" + isWithinVoipWindow()
                                     + ", answeredFromWatch=" + sAnsweredFromWatch
+                                    + ", otherBtClaimed=" + sOtherBtHeadsetClaimedAudio
                                     + ", watchActiveHfp=" + isWatchCurrentActiveHfpDevice(ctx, cl)
                                     + ", otherBtHeadset=" + hasOtherConnectedBluetoothHeadset(ctx, cl) + ")");
                             if (mode == android.media.AudioManager.MODE_IN_COMMUNICATION && isWithinVoipWindow()) {
@@ -5776,10 +6099,13 @@ public class NotifyWeatherHook {
                                         routeVoipAudioToWatch(ctx, cl, "OnModeChangedListener(MODE_IN_COMMUNICATION from Watch)");
                                     } else {
                                         logInfo("[VoipFix] MODE_IN_COMMUNICATION answered from PHONE or BT Earbuds (otherBtConnected="
-                                                + hasOtherConnectedBluetoothHeadset(ctx, cl) + ") -> NOT routing to watch (preserving earbuds/phone priority)!");
+                                                + hasOtherConnectedBluetoothHeadset(ctx, cl)
+                                                + ", otherBtClaimed=" + sOtherBtHeadsetClaimedAudio
+                                                + ") -> NOT routing to watch (preserving earbuds/phone priority)!");
                                     }
                                 }, 150L);
-                            } else if (mode == android.media.AudioManager.MODE_NORMAL && (sVoipCallAnswered || sAnsweredFromWatch || sForceScoApplied)) {
+                            } else if (mode == android.media.AudioManager.MODE_NORMAL
+                                    && (sVoipCallAnswered || sAnsweredFromWatch || sForceScoApplied || sOtherBtHeadsetClaimedAudio || sLastVoipRingingStartMs > 0L)) {
                                 getVoipHandler().postDelayed(() -> {
                                     if (!isPhoneInVoipCommunication(ctx)) {
                                         stopVoipWatchAudioRouting(ctx, "OnModeChangedListener(MODE_NORMAL)");
@@ -5952,10 +6278,10 @@ public class NotifyWeatherHook {
                         }
                     }
 
-                    // 4. Legacy startBluetoothSco fallback ONLY when watch is active HFP device or no other BT headset is connected
-                    // (avoid accidentally opening SCO on earbuds if earbuds are connected and watch wasn't in availableCommDevices)
-                    boolean safeForGenericSco = !hasOtherConnectedBluetoothHeadset(ctx, cl)
-                            || isWatchCurrentActiveHfpDevice(ctx, cl);
+                    // 4. Legacy startBluetoothSco fallback ONLY when NO other Bluetooth headset is connected at all!
+                    // CRITICAL: Never call device-agnostic am.startBluetoothSco() when earbuds/another headset are connected,
+                    // because it creates a sticky bt_sco client for com.mc.amazfit1 that overrides LINE's earbuds route!
+                    boolean safeForGenericSco = !hasOtherConnectedBluetoothHeadset(ctx, cl) && !sOtherBtHeadsetClaimedAudio;
                     if (!routedSpecificWatchSco && safeForGenericSco && !am.isBluetoothScoOn()) {
                         am.startBluetoothSco();
                         am.setBluetoothScoOn(true);
@@ -5973,10 +6299,18 @@ public class NotifyWeatherHook {
         if (ctx == null) ctx = sAppContext;
         try {
             boolean wasRoutedToWatch = sAnsweredFromWatch || sVoipVirtualScoStarted || sForceScoApplied;
+            if (sVoipHandler != null) {
+                sVoipHandler.removeCallbacksAndMessages(null);
+            }
             sVoipCallAnswered = false;
             sAnsweredFromWatch = false;
             sOtherBtHeadsetClaimedAudio = false;
+            sWatchWasActiveHfpAtRingingStart = false;
+            sOtherBtConnectedAtRingingStart = false;
+            sLastVoipRingingStartMs = 0L;
+            sLastVoipAnsweredMs = 0L;
             sLastWatchHfpActiveMs = 0L;
+            sLastHfpScoActiveMs = 0L;
             if (sForceScoApplied) {
                 setHeadsetForceScoAudio(false);
             }

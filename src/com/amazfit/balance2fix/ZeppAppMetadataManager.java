@@ -59,17 +59,25 @@ public final class ZeppAppMetadataManager {
 
     // Balance 2 (9568512 / 9568513) + Balance 1st gen (8454401) deviceSource fallbacks
     private static final int[] ZEPP_DEVICE_SOURCES = new int[]{9568512, 9568513, 8454401};
+    // Zepp OS 6 API level (required by Zepp Market API; omitting api_level defaults to Zepp OS 1.0 and hides OS 3+/5+/6+ apps like 1049670/1047865!)
+    private static final int ZEPP_API_LEVEL = 600;
+    private static final long MISS_COOLDOWN_MS = 5L * 60L * 1000L; // 5 min negative-miss cooldown
     private static final String[] ZEPP_MARKET_HOSTS = new String[]{
-            "https://api-watch.zepp.com",
-            "https://api-watch-us2.zepp.com",
-            "https://api-watch-cn.zepp.com"
+            "https://api-mifit-cn3.zepp.com",
+            "https://api-mifit.zepp.com",
+            "https://api-mifit-us2.zepp.com",
+            "https://api-mifit-de2.zepp.com",
+            "https://api-mifit-sg2.zepp.com"
     };
 
     private static final ExecutorService sExecutor = Executors.newSingleThreadExecutor();
     private static final Map<Integer, AppMeta> sCache = new ConcurrentHashMap<>();
+    private static final Map<Integer, Long> sMissUntilMs = new ConcurrentHashMap<>();
     private static volatile boolean sCatalogLoaded = false;
     private static volatile boolean sBundledSeeded = false;
     private static volatile String sZeppAppToken = "";
+    private static volatile String sZeppUserId = "";
+    private static volatile String sZeppApiHost = "";
     private static volatile String sCustomNamesRaw = "";
     private static final Map<Integer, String> sCustomNames = new ConcurrentHashMap<>();
     private static final Set<String> sInFlightQueries = Collections.synchronizedSet(new HashSet<>());
@@ -94,13 +102,45 @@ public final class ZeppAppMetadataManager {
     }
 
     public static void updateConfig(String zeppAppToken, String customNamesRaw) {
-        sZeppAppToken = zeppAppToken != null ? zeppAppToken.trim() : "";
+        updateConfig(zeppAppToken, sZeppUserId, sZeppApiHost, customNamesRaw);
+    }
+
+    public static void updateConfig(String zeppAppToken, String zeppUserId, String zeppApiHost, String customNamesRaw) {
+        String newTok = zeppAppToken != null ? zeppAppToken.trim() : "";
+        String newHost = normalizeHost(zeppApiHost);
+        if (!newTok.equals(sZeppAppToken) || !newHost.equals(sZeppApiHost)) {
+            sMissUntilMs.clear();
+        }
+        sZeppAppToken = newTok;
+        sZeppUserId = zeppUserId != null ? zeppUserId.trim() : "";
+        sZeppApiHost = newHost;
         sCustomNamesRaw = customNamesRaw != null ? customNamesRaw : "";
         parseCustomNames(sCustomNamesRaw);
     }
 
+    private static String normalizeHost(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        if (s.isEmpty()) return "";
+        if (!s.startsWith("http://") && !s.startsWith("https://")) {
+            s = "https://" + s;
+        }
+        while (s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        return s;
+    }
+
     public static String getZeppAppToken() {
         return sZeppAppToken;
+    }
+
+    public static String getZeppUserId() {
+        return sZeppUserId;
+    }
+
+    public static String getZeppApiHost() {
+        return sZeppApiHost;
     }
 
     public static String getCustomNamesRaw() {
@@ -361,9 +401,12 @@ public final class ZeppAppMetadataManager {
                 modifiedAny = true;
             }
 
-            // 3. Queue for Zepp Cloud Store lookup if still missing name or icon
+            // 3. Queue for Zepp Cloud Store lookup if still missing name or icon (respecting negative-miss cooldown)
             if ((needsName || needsIcon) && seenMissing.add(appId)) {
-                missingIds.add(appId);
+                Long missUntil = sMissUntilMs.get(appId);
+                if (missUntil == null || System.currentTimeMillis() >= missUntil) {
+                    missingIds.add(appId);
+                }
             }
         }
 
@@ -373,8 +416,10 @@ public final class ZeppAppMetadataManager {
 
         if (!missingIds.isEmpty()) {
             String token = sZeppAppToken;
+            String uid = sZeppUserId;
+            String host = sZeppApiHost;
             if (token != null && !token.isEmpty()) {
-                fetchFromZeppStoreAsync(act, appCtx, adapter, missingIds, token);
+                fetchFromZeppStoreAsync(act, appCtx, adapter, missingIds, token, uid, host);
             } else {
                 HookBridge.logInfo(TAG, "[AppMeta] " + missingIds.size()
                         + " apps still missing metadata (" + missingIds + "); Zepp apptoken not configured");
@@ -387,7 +432,9 @@ public final class ZeppAppMetadataManager {
             final Context appCtx,
             final Object adapter,
             final List<Integer> missingIds,
-            final String token) {
+            final String token,
+            final String userId,
+            final String preferredHost) {
         final String key = missingIds.toString();
         if (!sInFlightQueries.add(key)) return;
 
@@ -395,7 +442,15 @@ public final class ZeppAppMetadataManager {
             @Override
             public void run() {
                 try {
-                    Map<Integer, AppMeta> resolved = queryZeppStoreBatch(missingIds, token);
+                    Map<Integer, AppMeta> resolved = queryZeppStoreBatch(missingIds, token, userId, preferredHost);
+                    long missExpiry = System.currentTimeMillis() + MISS_COOLDOWN_MS;
+                    for (Integer reqId : missingIds) {
+                        if (resolved.containsKey(reqId)) {
+                            sMissUntilMs.remove(reqId);
+                        } else {
+                            sMissUntilMs.put(reqId, missExpiry);
+                        }
+                    }
                     if (resolved.isEmpty()) return;
 
                     for (Map.Entry<Integer, AppMeta> entry : resolved.entrySet()) {
@@ -475,20 +530,47 @@ public final class ZeppAppMetadataManager {
     }
 
     /**
-     * Queries official Zepp Market API for a batch of appIds. Also callable from MainActivity for testing.
+     * Queries official Zepp Market API for a batch of watch appIds (metas.builtin_id).
+     * Endpoint verified from official Zepp app (Ldim.g / Lglg0.i):
+     *   GET https://api-mifit[-region].zepp.com/market/devices/{devSource}/lightapp/apps
+     *       ?customizable=disable&app_ids={csv}&versions=&page=1&per_page={n}&userid={uid}&lang={lang}
      */
     public static Map<Integer, AppMeta> queryZeppStoreBatch(List<Integer> appIds, String token) {
+        return queryZeppStoreBatch(appIds, token, sZeppUserId, sZeppApiHost);
+    }
+
+    public static Map<Integer, AppMeta> queryZeppStoreBatch(
+            List<Integer> appIds, String token, String userId, String preferredHost) {
         Map<Integer, AppMeta> result = new LinkedHashMap<>();
         if (appIds == null || appIds.isEmpty() || token == null || token.trim().isEmpty()) {
             return result;
         }
         Set<Integer> remaining = new HashSet<>(appIds);
-        String lang = Locale.getDefault().toLanguageTag();
-        if (lang == null || lang.isEmpty()) lang = "zh-TW";
+        String langTag = Locale.getDefault().toLanguageTag();
+        if (langTag == null || langTag.isEmpty()) langTag = "zh-TW";
+        String langParam = langTag.replace('-', '_');
+        String uid = userId != null ? userId.trim() : "";
 
-        for (String host : ZEPP_MARKET_HOSTS) {
+        List<String> hostsToTry = new ArrayList<>();
+        String normPref = normalizeHost(preferredHost);
+        if (!normPref.isEmpty()) {
+            hostsToTry.add(normPref);
+            // Only add 2 primary fallback clusters if user already has a known regional host
+            if (!hostsToTry.contains("https://api-mifit.zepp.com")) hostsToTry.add("https://api-mifit.zepp.com");
+            if (!hostsToTry.contains("https://api-mifit-us2.zepp.com")) hostsToTry.add("https://api-mifit-us2.zepp.com");
+        } else {
+            for (String h : ZEPP_MARKET_HOSTS) {
+                if (!hostsToTry.contains(h)) {
+                    hostsToTry.add(h);
+                }
+            }
+        }
+
+        for (int hostIdx = 0; hostIdx < hostsToTry.size(); hostIdx++) {
+            String host = hostsToTry.get(hostIdx);
             boolean hostAuthFailed = false;
-            for (int devSource : ZEPP_DEVICE_SOURCES) {
+            int[] devSourcesToTry = (hostIdx == 0) ? ZEPP_DEVICE_SOURCES : new int[]{9568512};
+            for (int devSource : devSourcesToTry) {
                 if (remaining.isEmpty()) break;
                 StringBuilder csv = new StringBuilder();
                 for (Integer id : remaining) {
@@ -496,8 +578,11 @@ public final class ZeppAppMetadataManager {
                     csv.append(id);
                 }
                 String urlStr = host + "/market/devices/" + devSource
-                        + "/apps?customizable=disable&app_ids=" + csv
-                        + "&page=1&per_page=" + Math.max(50, remaining.size());
+                        + "/lightapp/apps?customizable=disable&app_ids=" + csv
+                        + "&versions=&page=1&per_page=" + Math.max(50, remaining.size())
+                        + "&lang=" + langParam
+                        + "&api_level=" + ZEPP_API_LEVEL
+                        + (uid.isEmpty() ? "" : ("&userid=" + uid));
                 HttpURLConnection conn = null;
                 try {
                     conn = (HttpURLConnection) new URL(urlStr).openConnection();
@@ -505,11 +590,15 @@ public final class ZeppAppMetadataManager {
                     conn.setConnectTimeout(8000);
                     conn.setReadTimeout(10000);
                     conn.setRequestProperty("apptoken", token.trim());
+                    if (!uid.isEmpty()) {
+                        conn.setRequestProperty("userid", uid);
+                    }
                     conn.setRequestProperty("appname", "com.huami.midong");
                     conn.setRequestProperty("appplatform", "android_phone");
                     conn.setRequestProperty("callid", String.valueOf(System.currentTimeMillis()));
                     conn.setRequestProperty("v", "1.0");
-                    conn.setRequestProperty("Accept-Language", lang);
+                    conn.setRequestProperty("lang", langParam);
+                    conn.setRequestProperty("Accept-Language", langTag);
                     conn.setRequestProperty("Accept", "application/json");
 
                     int code = conn.getResponseCode();
@@ -519,12 +608,14 @@ public final class ZeppAppMetadataManager {
                         break;
                     }
                     if (code < 200 || code >= 300) {
+                        HookBridge.logInfo(TAG, "[AppMeta] Zepp API " + host + " dev=" + devSource + " returned HTTP " + code);
                         continue;
                     }
                     String body = readStreamUtf8(conn.getInputStream());
                     int foundHere = parseZeppMarketJson(body, result, remaining);
                     HookBridge.logInfo(TAG, "[AppMeta] Zepp API " + host + " dev=" + devSource
-                            + " resolved " + foundHere + " apps, remaining=" + remaining.size());
+                            + " (api_level=" + ZEPP_API_LEVEL + ") resolved " + foundHere
+                            + " apps, remaining=" + remaining.size());
                 } catch (Throwable t) {
                     HookBridge.logError(TAG, "[AppMeta] Zepp API request failed: " + urlStr, t);
                 } finally {
@@ -565,19 +656,25 @@ public final class ZeppAppMetadataManager {
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject obj = arr.optJSONObject(i);
                 if (obj == null) continue;
-                int id = obj.optInt("id", 0);
+                JSONObject metas = obj.optJSONObject("metas");
+                // CRITICAL: Official Zepp Market returns store listing ID in "id" (e.g. 105534),
+                // while the actual watch AppID shown by Notify is "metas.builtin_id" (e.g. 1001129)!
+                int id = (metas != null) ? metas.optInt("builtin_id", 0) : 0;
+                if (id <= 0) id = obj.optInt("builtin_id", 0);
                 if (id <= 0) id = obj.optInt("app_id", 0);
                 if (id <= 0) id = obj.optInt("appId", 0);
+                if (id <= 0) id = obj.optInt("id", 0);
                 if (id <= 0) continue;
 
                 String name = obj.optString("name", "").trim();
                 if (name.isEmpty()) name = obj.optString("title", "").trim();
-                String desc = obj.optString("briefDescription", "").trim();
-                if (desc.isEmpty()) desc = obj.optString("brief_description", "").trim();
+                String desc = obj.optString("brief_description", "").trim();
+                if (desc.isEmpty()) desc = obj.optString("briefDescription", "").trim();
                 if (desc.isEmpty()) desc = obj.optString("description", "").trim();
                 if (desc.length() > 140) desc = desc.substring(0, 140) + "…";
 
                 String icon = obj.optString("image", "").trim();
+                if (icon.isEmpty() && metas != null) icon = metas.optString("device_image", "").trim();
                 if (icon.isEmpty()) icon = obj.optString("icon", "").trim();
                 if (icon.isEmpty()) icon = obj.optString("iconUrl", "").trim();
                 if (icon.isEmpty()) icon = obj.optString("icon_url", "").trim();
@@ -592,6 +689,153 @@ public final class ZeppAppMetadataManager {
             HookBridge.logError(TAG, "[AppMeta] parseZeppMarketJson failed", t);
         }
         return count;
+    }
+
+    /**
+     * Extracts compact metadata + PNG-encoded icon bytes from a Zepp {@code device.zip} without touching disk.
+     * Used by MainActivity to import pre-installed apps from Zepp's local {@code files/light_app_store/}.
+     */
+    public static JSONObject extractCompactMetaFromDeviceZip(byte[] deviceZipBytes) {
+        if (deviceZipBytes == null || deviceZipBytes.length < 32) return null;
+        try {
+            String appJsonText = null;
+            Map<String, byte[]> iconCandidates = new HashMap<>();
+            try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(deviceZipBytes))) {
+                ZipEntry ze;
+                while ((ze = zis.getNextEntry()) != null) {
+                    if (ze.isDirectory()) continue;
+                    String name = ze.getName();
+                    String low = name.toLowerCase(Locale.ROOT);
+                    if ("app.json".equals(low)) {
+                        appJsonText = new String(readAllBytes(zis, 256 * 1024), StandardCharsets.UTF_8);
+                    } else if (low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".webp") || low.endsWith(".tga")) {
+                        if (low.contains("icon") || low.startsWith("assets/")) {
+                            byte[] img = readAllBytes(zis, 1024 * 1024);
+                            if (img != null && img.length > 16) {
+                                iconCandidates.put(name, img);
+                            }
+                        }
+                    }
+                }
+            }
+            if (appJsonText == null || appJsonText.isEmpty()) return null;
+            JSONObject root = new JSONObject(appJsonText);
+            JSONObject app = root.optJSONObject("app");
+            if (app == null) return null;
+            int appId = app.optInt("appId", 0);
+            if (appId <= 0) return null;
+
+            String appName = app.optString("appName", "").trim();
+            JSONObject i18n = root.optJSONObject("i18n");
+            if (i18n != null) {
+                String langTag = Locale.getDefault().toLanguageTag();
+                JSONObject locObj = i18n.optJSONObject(langTag);
+                if (locObj == null && langTag.startsWith("zh")) {
+                    locObj = i18n.optJSONObject("zh-TW");
+                    if (locObj == null) locObj = i18n.optJSONObject("zh-CN");
+                }
+                if (locObj != null) {
+                    String locName = locObj.optString("appName", "").trim();
+                    if (!locName.isEmpty()) appName = locName;
+                }
+            }
+            if (appName.isEmpty()) appName = "App #" + appId;
+            String desc = app.optString("description", "").trim();
+            String iconSpec = app.optString("icon", "icon.png").trim();
+            byte[] rawIcon = findMatchingIconBytes(iconCandidates, iconSpec);
+            String iconB64 = "";
+            if (rawIcon != null) {
+                byte[] pngBytes = decodeZeppIconToPngBytes(rawIcon);
+                if (pngBytes != null && pngBytes.length > 0 && pngBytes.length <= 96 * 1024) {
+                    iconB64 = android.util.Base64.encodeToString(pngBytes, android.util.Base64.NO_WRAP);
+                }
+            }
+            JSONObject item = new JSONObject();
+            item.put("appId", appId);
+            item.put("name", appName);
+            item.put("desc", desc);
+            item.put("iconB64", iconB64);
+            return item;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Imports a JSON array of compact metadata entries sent from MainActivity into Notify's disk catalog.
+     */
+    public static int importCompactMetaBundle(Context ctx, String bundleJson) {
+        if (ctx == null || bundleJson == null || bundleJson.trim().isEmpty()) return 0;
+        int imported = 0;
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            ensureCatalogLoaded(appCtx);
+            JSONArray arr = new JSONArray(bundleJson);
+            File dir = new File(appCtx.getFilesDir(), META_DIR_NAME);
+            if (!dir.exists()) dir.mkdirs();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                int appId = o.optInt("appId", 0);
+                if (appId <= 0) continue;
+                String name = o.optString("name", "").trim();
+                String desc = o.optString("desc", "").trim();
+                String iconB64 = o.optString("iconB64", "");
+                String iconUri = o.optString("iconUrl", "").trim();
+                if (!iconB64.isEmpty()) {
+                    try {
+                        byte[] png = android.util.Base64.decode(iconB64, android.util.Base64.DEFAULT);
+                        if (png != null && png.length > 16) {
+                            File outFile = new File(dir, appId + ".png");
+                            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                                fos.write(png);
+                                fos.flush();
+                            }
+                            iconUri = "file://" + outFile.getAbsolutePath();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                AppMeta prev = sCache.get(appId);
+                if (iconUri.isEmpty() && prev != null) iconUri = prev.iconUrl;
+                if (name.isEmpty() && prev != null) name = prev.name;
+                sCache.put(appId, new AppMeta(appId, name, desc, iconUri, "zepp_local"));
+                sMissUntilMs.remove(appId);
+                imported++;
+            }
+            if (imported > 0) {
+                saveCatalog(appCtx);
+                HookBridge.logInfo(TAG, "[AppMeta] Imported " + imported + " local Zepp mini-app metadata entries into catalog");
+            }
+        } catch (Throwable t) {
+            HookBridge.logError(TAG, "[AppMeta] importCompactMetaBundle failed", t);
+        }
+        return imported;
+    }
+
+    private static byte[] decodeZeppIconToPngBytes(byte[] raw) {
+        if (raw == null || raw.length < 18) return null;
+        Bitmap bmp = null;
+        try {
+            bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+            if (bmp == null) {
+                bmp = decodeZeppTgaBitmap(raw);
+            }
+            if (bmp == null) return null;
+            // Scale down oversized icons to <=128x128 so IPC bundle stays tiny and sharp
+            Bitmap target = bmp;
+            if (bmp.getWidth() > 128 || bmp.getHeight() > 128) {
+                target = Bitmap.createScaledBitmap(bmp, 128, 128, true);
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            target.compress(Bitmap.CompressFormat.PNG, 92, bos);
+            if (target != bmp) target.recycle();
+            return bos.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (bmp != null) bmp.recycle();
+        }
     }
 
     // =========================================================================
