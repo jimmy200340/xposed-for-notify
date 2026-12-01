@@ -24,9 +24,10 @@ public class LegacyXposedEntry implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
-        if (lpparam == null || !NotifyWeatherHook.TARGET_PACKAGE.equals(lpparam.packageName)) {
+        if (lpparam == null || lpparam.packageName == null || MODULE_PACKAGE.equals(lpparam.packageName)) {
             return;
         }
+        String pkg = lpparam.packageName;
 
         final String apiDesc = buildApiDescription();
         HookBridge.setBackend(new HookBridge.Backend() {
@@ -101,12 +102,24 @@ public class LegacyXposedEntry implements IXposedHookLoadPackage {
             }
         });
 
-        ApplicationInfo appInfo = null;
-        try {
-            appInfo = (ApplicationInfo) lpparam.getClass().getField("appInfo").get(lpparam);
-        } catch (Throwable ignored) {
+        if (NotifyWeatherHook.TARGET_PACKAGE.equals(pkg)) {
+            ApplicationInfo appInfo = null;
+            try {
+                appInfo = (ApplicationInfo) lpparam.getClass().getField("appInfo").get(lpparam);
+            } catch (Throwable ignored) {
+            }
+            NotifyWeatherHook.initForPackage(pkg, lpparam.classLoader, appInfo);
+        } else if ("android".equals(pkg)) {
+            VoipTelecomGuard.initForSystemServer(lpparam.classLoader);
+        } else if ("com.android.server.telecom".equals(pkg)) {
+            VoipTelecomGuard.tryHookTelecom(lpparam.classLoader);
+        } else if (lpparam.isFirstApplication
+                && (lpparam.processName == null || !lpparam.processName.startsWith(NotifyWeatherHook.TARGET_PACKAGE))
+                && !"com.google.android.gms".equals(pkg)
+                && !"com.google.android.webview".equals(pkg)
+                && !"com.android.webview".equals(pkg)) {
+            VoipTelecomGuard.initForVoipApp(pkg, lpparam.classLoader);
         }
-        NotifyWeatherHook.initForPackage(lpparam.packageName, lpparam.classLoader, appInfo);
     }
 
     private static String buildApiDescription() {

@@ -18,12 +18,18 @@ import io.github.libxposed.api.XposedModule;
 public class ModernXposedEntry extends XposedModule {
 
     private static final String TAG = "Balance2WeatherFix";
+    private static volatile String sProcessName = "";
+    private static volatile boolean sIsSystemServer = false;
 
     public ModernXposedEntry() {
     }
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
+        if (param != null) {
+            sProcessName = param.getProcessName() != null ? param.getProcessName() : "";
+            sIsSystemServer = param.isSystemServer();
+        }
         final String apiDesc = buildApiDescription();
         HookBridge.setBackend(new HookBridge.Backend() {
             @Override
@@ -107,9 +113,40 @@ public class ModernXposedEntry extends XposedModule {
     }
 
     @Override
+    public void onSystemServerStarting(SystemServerStartingParam param) {
+        if (param == null) return;
+        VoipTelecomGuard.initForSystemServer(param.getClassLoader());
+    }
+
+    @Override
+    public void onPackageLoaded(PackageLoadedParam param) {
+        if (param == null) return;
+        if ("com.android.server.telecom".equals(param.getPackageName())) {
+            VoipTelecomGuard.tryHookTelecom(param.getDefaultClassLoader());
+        }
+    }
+
+    @Override
     public void onPackageReady(PackageReadyParam param) {
         if (param == null) return;
-        NotifyWeatherHook.initForPackage(param.getPackageName(), param.getClassLoader(), param.getApplicationInfo());
+        String pkg = param.getPackageName();
+        ClassLoader cl = param.getClassLoader();
+        if (NotifyWeatherHook.TARGET_PACKAGE.equals(pkg)) {
+            NotifyWeatherHook.initForPackage(pkg, cl, param.getApplicationInfo());
+        } else if ("android".equals(pkg)) {
+            VoipTelecomGuard.initForSystemServer(cl);
+        } else if ("com.android.server.telecom".equals(pkg)) {
+            VoipTelecomGuard.tryHookTelecom(cl);
+        } else if (pkg != null && !pkg.isEmpty()
+                && !sIsSystemServer
+                && param.isFirstPackage()
+                && !sProcessName.startsWith(NotifyWeatherHook.TARGET_PACKAGE)
+                && !"com.amazfit.balance2fix".equals(pkg)
+                && !"com.google.android.gms".equals(pkg)
+                && !"com.google.android.webview".equals(pkg)
+                && !"com.android.webview".equals(pkg)) {
+            VoipTelecomGuard.initForVoipApp(pkg, cl);
+        }
     }
 
     private String buildApiDescription() {

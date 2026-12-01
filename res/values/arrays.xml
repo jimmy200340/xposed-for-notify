@@ -2,5 +2,7 @@
 <resources>
     <string-array name="xposed_scope">
         <item>com.mc.amazfit1</item>
+        <item>android</item>
+        <item>jp.naver.line.android</item>
     </string-array>
 </resources>
