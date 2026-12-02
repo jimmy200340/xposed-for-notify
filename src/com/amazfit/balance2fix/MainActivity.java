@@ -19,6 +19,7 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
@@ -77,6 +78,7 @@ public class MainActivity extends Activity {
     private EditText etHaToken;
     private EditText etHaFilter;
     private TextView tvHaTestResult;
+    private TextView tvHaZpkProgress;
     private TextView tvZpkProgress;
     private EditText etZeppToken;
     private EditText etCustomAppNames;
@@ -86,6 +88,14 @@ public class MainActivity extends Activity {
     private TextView tvAgpsExpire;
     private TextView tvAgpsProgress;
     private boolean suppressSwitchCallback = false;
+
+    // 4-Tab Bottom Navigation state
+    private static final String KEY_LAST_TAB = "ui_last_selected_tab";
+    private final ScrollView[] tabPages = new ScrollView[4];
+    private final LinearLayout[] tabButtons = new LinearLayout[4];
+    private final TextView[] tabIcons = new TextView[4];
+    private final TextView[] tabLabels = new TextView[4];
+    private int currentTabIndex = 0;
 
     private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
         @Override
@@ -126,14 +136,9 @@ public class MainActivity extends Activity {
                 String zpkMsg = intent.getStringExtra("msg");
                 boolean done = intent.getBooleanExtra("done", false);
                 boolean success = intent.getBooleanExtra("success", true);
-                if (zpkMsg != null && tvZpkProgress != null) {
-                    tvZpkProgress.setVisibility(View.VISIBLE);
-                    tvZpkProgress.setText(zpkMsg);
-                    if (done) {
-                        tvZpkProgress.setTextColor(Color.parseColor(success ? "#81C784" : "#FF8A80"));
-                    } else {
-                        tvZpkProgress.setTextColor(Color.parseColor("#4FC3F7"));
-                    }
+                if (zpkMsg != null) {
+                    String colorHex = done ? (success ? "#81C784" : "#FF8A80") : "#4FC3F7";
+                    setZpkStatus(zpkMsg, colorHex);
                 }
             }
         }
@@ -142,10 +147,23 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            currentTabIndex = savedInstanceState.getInt(KEY_LAST_TAB, 0);
+        } else {
+            currentTabIndex = getSafePrefs().getInt(KEY_LAST_TAB, 0);
+        }
+        if (currentTabIndex < 0 || currentTabIndex >= 4) currentTabIndex = 0;
         buildUI();
         loadPrefsIntoUI();
+        selectTab(currentTabIndex, false);
         broadcastConfigToNotify(false);
         requestStatusFromNotify();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(KEY_LAST_TAB, currentTabIndex);
     }
 
     @Override
@@ -332,51 +350,218 @@ public class MainActivity extends Activity {
     }
 
     private void buildUI() {
+        try {
+            if (Build.VERSION.SDK_INT >= 21 && getWindow() != null) {
+                getWindow().setStatusBarColor(Color.parseColor("#141C27"));
+                getWindow().setNavigationBarColor(Color.parseColor("#141C27"));
+            }
+        } catch (Throwable ignored) {}
+
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackgroundColor(Color.parseColor("#0F1419"));
+        shell.setFitsSystemWindows(true);
+
+        // =====================================================================
+        // Fixed Compact Header Bar (Visible across all 4 tabs)
+        // =====================================================================
+        LinearLayout headerBar = new LinearLayout(this);
+        headerBar.setOrientation(LinearLayout.VERTICAL);
+        headerBar.setBackgroundColor(Color.parseColor("#141C27"));
+        headerBar.setPadding(dp(18), dp(14), dp(18), dp(12));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView title = new TextView(this);
+        title.setText("Notify Balance 2 Fix");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        titleRow.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView badge = new TextView(this);
+        String verBadge = "Zepp OS 6";
+        try {
+            String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (vn != null && !vn.isEmpty()) verBadge = "v" + vn;
+        } catch (Throwable ignored) {}
+        badge.setText(verBadge);
+        badge.setTextColor(Color.parseColor("#90CAF9"));
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setPadding(dp(9), dp(3), dp(9), dp(3));
+        GradientDrawable badgeBg = new GradientDrawable();
+        badgeBg.setColor(Color.parseColor("#1E2E42"));
+        badgeBg.setCornerRadius(dp(10));
+        badgeBg.setStroke(dp(1), Color.parseColor("#2E4A6B"));
+        badge.setBackground(badgeBg);
+        titleRow.addView(badge);
+
+        headerBar.addView(titleRow);
+
+        tvHookStatus = new TextView(this);
+        tvHookStatus.setText("● 等待 Notify for Amazfit 回應狀態...");
+        tvHookStatus.setTextColor(Color.parseColor("#FFD54F"));
+        tvHookStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tvHookStatus.setPadding(0, dp(5), 0, 0);
+        headerBar.addView(tvHookStatus);
+
+        shell.addView(headerBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        View headerDivider = new View(this);
+        headerDivider.setBackgroundColor(Color.parseColor("#263447"));
+        shell.addView(headerDivider, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+
+        // =====================================================================
+        // Tab Content Container (4 Independent Scrollable Pages)
+        // =====================================================================
+        FrameLayout tabContainer = new FrameLayout(this);
+        shell.addView(tabContainer, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        tabPages[0] = buildOverviewTabPage();
+        tabPages[1] = buildAgpsTabPage();
+        tabPages[2] = buildHaTabPage();
+        tabPages[3] = buildAppsTabPage();
+
+        for (int i = 0; i < 4; i++) {
+            tabPages[i].setVisibility(i == currentTabIndex ? View.VISIBLE : View.GONE);
+            tabContainer.addView(tabPages[i], new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        }
+
+        // =====================================================================
+        // Bottom Navigation Bar (4 Tabs: 總覽 / AGPS / HA / 小程式)
+        // =====================================================================
+        View navDivider = new View(this);
+        navDivider.setBackgroundColor(Color.parseColor("#263447"));
+        shell.addView(navDivider, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+
+        LinearLayout bottomNav = new LinearLayout(this);
+        bottomNav.setOrientation(LinearLayout.HORIZONTAL);
+        bottomNav.setBackgroundColor(Color.parseColor("#141C27"));
+        bottomNav.setPadding(dp(8), dp(6), dp(8), dp(8));
+
+        final String[] icons = new String[]{"🎛️", "🛰️", "💡", "🧩"};
+        final String[] labels = new String[]{"總覽", "AGPS", "HA", "小程式"};
+
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(dp(4), dp(6), dp(4), dp(6));
+
+            TextView tvIcon = new TextView(this);
+            tvIcon.setText(icons[i]);
+            tvIcon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+            tvIcon.setGravity(Gravity.CENTER);
+            item.addView(tvIcon);
+
+            TextView tvLabel = new TextView(this);
+            tvLabel.setText(labels[i]);
+            tvLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tvLabel.setGravity(Gravity.CENTER);
+            tvLabel.setPadding(0, dp(2), 0, 0);
+            item.addView(tvLabel);
+
+            item.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    selectTab(idx, true);
+                }
+            });
+
+            tabButtons[i] = item;
+            tabIcons[i] = tvIcon;
+            tabLabels[i] = tvLabel;
+
+            LinearLayout.LayoutParams lpItem = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            lpItem.setMargins(dp(3), 0, dp(3), 0);
+            bottomNav.addView(item, lpItem);
+        }
+
+        shell.addView(bottomNav, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        setContentView(shell);
+    }
+
+    private ScrollView createTabScrollContainer(LinearLayout[] outRoot) {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.parseColor("#0F1419"));
         scroll.setFillViewport(true);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(18);
-        root.setPadding(pad, dp(24), pad, dp(28));
+        root.setPadding(dp(16), dp(16), dp(16), dp(22));
         scroll.addView(root);
+        outRoot[0] = root;
+        return scroll;
+    }
 
-        // Header Card
-        LinearLayout headerCard = createCard("#1A2332", "#2E4057");
-        TextView title = new TextView(this);
-        title.setText("Notify Balance 2 Fix");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        headerCard.addView(title);
+    private TextView createSectionTitle(String text, String colorHex) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.parseColor(colorHex));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(dp(4), 0, 0, dp(8));
+        return tv;
+    }
 
-        TextView subtitle = new TextView(this);
-        subtitle.setText("Amazfit Balance 2 (Zepp OS 6) 專用 LSPosed 模組控制台");
-        subtitle.setTextColor(Color.parseColor("#90CAF9"));
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        subtitle.setPadding(0, dp(4), 0, dp(8));
-        headerCard.addView(subtitle);
+    private void selectTab(int index, boolean persist) {
+        if (index < 0 || index >= 4) index = 0;
+        currentTabIndex = index;
 
-        tvHookStatus = new TextView(this);
-        tvHookStatus.setText("● 等待 Notify for Amazfit 回應狀態...");
-        tvHookStatus.setTextColor(Color.parseColor("#FFD54F"));
-        tvHookStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        headerCard.addView(tvHookStatus);
-        root.addView(headerCard);
+        for (int i = 0; i < 4; i++) {
+            boolean active = (i == index);
+            if (tabPages[i] != null) {
+                tabPages[i].setVisibility(active ? View.VISIBLE : View.GONE);
+            }
+            if (tabButtons[i] != null) {
+                if (active) {
+                    GradientDrawable gd = new GradientDrawable();
+                    gd.setColor(Color.parseColor("#1E2E42"));
+                    gd.setCornerRadius(dp(12));
+                    gd.setStroke(dp(1), Color.parseColor("#2E4A6B"));
+                    tabButtons[i].setBackground(gd);
+                } else {
+                    tabButtons[i].setBackground(null);
+                }
+            }
+            if (tabIcons[i] != null) {
+                tabIcons[i].setAlpha(active ? 1.0f : 0.55f);
+            }
+            if (tabLabels[i] != null) {
+                tabLabels[i].setTextColor(Color.parseColor(active ? "#4FC3F7" : "#78909C"));
+                tabLabels[i].setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            }
+        }
 
-        addSpacer(root, 14);
+        if (persist) {
+            try {
+                getSafePrefs().edit().putInt(KEY_LAST_TAB, index).apply();
+            } catch (Throwable ignored) {}
+        }
+    }
 
-        // Section Title: Hook Switches
-        TextView secSwitches = new TextView(this);
-        secSwitches.setText("模組 Hook 功能開關 (即時生效)");
-        secSwitches.setTextColor(Color.parseColor("#80CBC4"));
-        secSwitches.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        secSwitches.setTypeface(Typeface.DEFAULT_BOLD);
-        secSwitches.setPadding(dp(4), 0, 0, dp(8));
-        root.addView(secSwitches);
+    // -------------------------------------------------------------------------
+    // Tab 0: 總覽 / 核心 Hook 開關
+    // -------------------------------------------------------------------------
+    private ScrollView buildOverviewTabPage() {
+        LinearLayout[] holder = new LinearLayout[1];
+        ScrollView scroll = createTabScrollContainer(holder);
+        LinearLayout root = holder[0];
 
-        // Switch 1: Weather
+        root.addView(createSectionTitle("模組 Hook 功能開關 (即時生效)", "#80CBC4"));
+
         swWeather = new Switch(this);
         root.addView(createSwitchCard(
                 "🌤️ 天氣同步修正 (Weather Hook)",
@@ -385,7 +570,6 @@ public class MainActivity extends Activity {
         ));
         addSpacer(root, 10);
 
-        // Switch 2: AGPS
         swAgps = new Switch(this);
         root.addView(createSwitchCard(
                 "🛰️ AGPS 星曆更新修正與選單 (GPS Hook)",
@@ -394,7 +578,6 @@ public class MainActivity extends Activity {
         ));
         addSpacer(root, 10);
 
-        // Switch 3: Bluetooth Unlock
         swBtUnlock = new Switch(this);
         root.addView(createSwitchCard(
                 "🔓 小米 HyperOS 藍牙螢幕解鎖 (BT Unlock Hook)",
@@ -403,16 +586,14 @@ public class MainActivity extends Activity {
         ));
         addSpacer(root, 10);
 
-        // Switch 4: VoIP Call Watch Answering & Audio Routing
         swVoipCall = new Switch(this);
         root.addView(createSwitchCard(
                 "📞 VoIP 網路電話手錶通話修正 (VoIP Call Hook)",
-                "修復 LINE / WhatsApp 等網路電話於手錶接聽時斷線或無聲問題，自動建立手錶藍牙 HFP SCO 雙向語音通話",
+                "修復 LINE / WhatsApp 等網路電話於手錶接聽時斷線或無聲問題，自動保護藍牙音訊路由與 HFP SCO 雙向語音通話",
                 swVoipCall
         ));
         addSpacer(root, 10);
 
-        // Switch 5: Home Assistant BLE Bridge (Endpoint 0xA0)
         swHaBridge = new Switch(this);
         root.addView(createSwitchCard(
                 "💡 Home Assistant 電燈藍牙橋接 (Endpoint 0xA0)",
@@ -432,16 +613,32 @@ public class MainActivity extends Activity {
         swVoipCall.setOnCheckedChangeListener(listener);
         swHaBridge.setOnCheckedChangeListener(listener);
 
-        addSpacer(root, 18);
+        addSpacer(root, 16);
+        root.addView(createSectionTitle("快速捷徑", "#80CBC4"));
 
-        // Section Title: AGPS Status & Actions
-        TextView secAgps = new TextView(this);
-        secAgps.setText("AGPS 衛星定位星曆狀態與捷徑");
-        secAgps.setTextColor(Color.parseColor("#80CBC4"));
-        secAgps.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        secAgps.setTypeface(Typeface.DEFAULT_BOLD);
-        secAgps.setPadding(dp(4), 0, 0, dp(8));
-        root.addView(secAgps);
+        LinearLayout quickCard = createCard("#18202C", "#2B3A4E");
+        Button btnOpenSettingsOverview = createStyledButton("⚙️ 開啟 Notify「裝置 > 手環設定 > 設定」", "#37474F");
+        btnOpenSettingsOverview.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openNotifyBandSettings();
+            }
+        });
+        quickCard.addView(btnOpenSettingsOverview);
+        root.addView(quickCard);
+
+        return scroll;
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 1: AGPS 衛星定位星曆
+    // -------------------------------------------------------------------------
+    private ScrollView buildAgpsTabPage() {
+        LinearLayout[] holder = new LinearLayout[1];
+        ScrollView scroll = createTabScrollContainer(holder);
+        LinearLayout root = holder[0];
+
+        root.addView(createSectionTitle("AGPS 衛星定位星曆狀態與更新", "#80CBC4"));
 
         LinearLayout agpsCard = createCard("#18202C", "#2B3A4E");
 
@@ -470,7 +667,7 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 if (!swAgps.isChecked()) {
-                    Toast.makeText(MainActivity.this, "請先開啟「AGPS 星曆更新修正與選單」開關", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, "請先到「總覽」分頁開啟「AGPS 星曆更新修正與選單」開關", Toast.LENGTH_SHORT).show();
                     return;
                 }
                 tvAgpsProgress.setVisibility(View.VISIBLE);
@@ -490,31 +687,35 @@ public class MainActivity extends Activity {
         btnOpenSettings.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                try {
-                    broadcastConfigToNotify(false);
-                    Intent openBs = new Intent("com.amazfit.balance2fix.OPEN_BAND_SETTINGS");
-                    openBs.setPackage("com.mc.amazfit1");
-                    openBs.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-                    sendBroadcast(openBs);
-                } catch (Throwable t) {
-                    Toast.makeText(MainActivity.this, "無法開啟 BandSettingsActivity: " + t.getMessage(), Toast.LENGTH_SHORT).show();
-                }
+                openNotifyBandSettings();
             }
         });
         agpsCard.addView(btnOpenSettings);
 
         root.addView(agpsCard);
 
-        addSpacer(root, 18);
+        addSpacer(root, 14);
 
-        // Section Title: Home Assistant Settings
-        TextView secHa = new TextView(this);
-        secHa.setText("Home Assistant 區域網路電燈設定 (手錶小程式專用)");
-        secHa.setTextColor(Color.parseColor("#80CBC4"));
-        secHa.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        secHa.setTypeface(Typeface.DEFAULT_BOLD);
-        secHa.setPadding(dp(4), 0, 0, dp(8));
-        root.addView(secHa);
+        LinearLayout tipCard = createCard("#151D28", "#243244");
+        TextView tvTip = new TextView(this);
+        tvTip.setText("💡 說明\n• Balance 2 (Zepp OS 6) 硬體採用 EPO 星曆格式 (0x8C/0x8D/0x8E)。\n• 本模組會自動略過舊版 600ms/包 限速並修正 12% 寫入卡住問題，完整傳送約需數秒。\n• 若手錶藍牙未連線，請先確認 Notify 主頁顯示已連線再按下更新。");
+        tvTip.setTextColor(Color.parseColor("#90A4AE"));
+        tvTip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tipCard.addView(tvTip);
+        root.addView(tipCard);
+
+        return scroll;
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 2: Home Assistant 智慧家庭 + 內建 HA 電燈小程式安裝
+    // -------------------------------------------------------------------------
+    private ScrollView buildHaTabPage() {
+        LinearLayout[] holder = new LinearLayout[1];
+        ScrollView scroll = createTabScrollContainer(holder);
+        LinearLayout root = holder[0];
+
+        root.addView(createSectionTitle("Home Assistant 區域網路電燈設定", "#80CBC4"));
 
         LinearLayout haCard = createCard("#18202C", "#2B3A4E");
 
@@ -584,16 +785,48 @@ public class MainActivity extends Activity {
 
         root.addView(haCard);
 
-        addSpacer(root, 18);
+        addSpacer(root, 16);
+        root.addView(createSectionTitle("HA 電燈手錶小程式 (內建 Balance 2 專用)", "#80CBC4"));
 
-        // Section Title: Official Zepp DfuV5 Safe Watch App (.zpk) Installer
-        TextView secZpk = new TextView(this);
-        secZpk.setText("手錶小程式安裝器 (官方 Zepp DfuV5 安全協定)");
-        secZpk.setTextColor(Color.parseColor("#80CBC4"));
-        secZpk.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        secZpk.setTypeface(Typeface.DEFAULT_BOLD);
-        secZpk.setPadding(dp(4), 0, 0, dp(8));
-        root.addView(secZpk);
+        LinearLayout haZpkCard = createCard("#18202C", "#2B3A4E");
+
+        TextView tvHaZpkInfo = new TextView(this);
+        tvHaZpkInfo.setText("採用官方 Zepp DfuV5 安全協定 (FIRMWARE_LITE_APP 0xA0)，僅寫入小程式沙盒分區，可直接安裝內建「HA 電燈」(AppID 1066510) 到 Balance 2。");
+        tvHaZpkInfo.setTextColor(Color.parseColor("#B0BEC5"));
+        tvHaZpkInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tvHaZpkInfo.setPadding(0, 0, 0, dp(10));
+        haZpkCard.addView(tvHaZpkInfo);
+
+        tvHaZpkProgress = new TextView(this);
+        tvHaZpkProgress.setTextColor(Color.parseColor("#4FC3F7"));
+        tvHaZpkProgress.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvHaZpkProgress.setPadding(0, 0, 0, dp(10));
+        tvHaZpkProgress.setVisibility(View.GONE);
+        haZpkCard.addView(tvHaZpkProgress);
+
+        Button btnInstallBundledHa = createStyledButton("📲 一鍵安裝內建「HA 電燈」手錶小程式 (Balance 2)", "#00897B");
+        btnInstallBundledHa.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                installBundledHaLightsZpk();
+            }
+        });
+        haZpkCard.addView(btnInstallBundledHa);
+
+        root.addView(haZpkCard);
+
+        return scroll;
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 3: 手錶小程式管理 (自訂 .zpk 安裝 + 名稱與縮圖修復)
+    // -------------------------------------------------------------------------
+    private ScrollView buildAppsTabPage() {
+        LinearLayout[] holder = new LinearLayout[1];
+        ScrollView scroll = createTabScrollContainer(holder);
+        LinearLayout root = holder[0];
+
+        root.addView(createSectionTitle("自訂手錶小程式安裝器 (官方 Zepp DfuV5 安全協定)", "#80CBC4"));
 
         LinearLayout zpkCard = createCard("#18202C", "#2B3A4E");
 
@@ -610,17 +843,6 @@ public class MainActivity extends Activity {
         tvZpkProgress.setPadding(0, 0, 0, dp(10));
         tvZpkProgress.setVisibility(View.GONE);
         zpkCard.addView(tvZpkProgress);
-
-        Button btnInstallBundledHa = createStyledButton("📲 一鍵安裝內建「HA 電燈」手錶小程式 (Balance 2)", "#00897B");
-        btnInstallBundledHa.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                installBundledHaLightsZpk();
-            }
-        });
-        zpkCard.addView(btnInstallBundledHa);
-
-        addSpacer(zpkCard, 10);
 
         Button btnPickCustomZpk = createStyledButton("📂 選擇其他 .zpk 手錶小程式安裝 (安全驗證)", "#455A64");
         btnPickCustomZpk.setOnClickListener(new View.OnClickListener() {
@@ -640,16 +862,9 @@ public class MainActivity extends Activity {
 
         root.addView(zpkCard);
 
-        addSpacer(root, 18);
+        addSpacer(root, 16);
 
-        // Section Title: Notify App Store Name & Icon Fix
-        TextView secAppMeta = new TextView(this);
-        secAppMeta.setText("手錶小程式名稱與縮圖修復 (裝置 > 應用程式)");
-        secAppMeta.setTextColor(Color.parseColor("#CE93D8"));
-        secAppMeta.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        secAppMeta.setTypeface(Typeface.DEFAULT_BOLD);
-        secAppMeta.setPadding(dp(4), 0, 0, dp(8));
-        root.addView(secAppMeta);
+        root.addView(createSectionTitle("手錶小程式名稱與縮圖修復 (裝置 > 應用程式)", "#CE93D8"));
 
         LinearLayout appMetaCard = createCard("#18202C", "#2B3A4E");
 
@@ -724,7 +939,20 @@ public class MainActivity extends Activity {
         appMetaCard.addView(btnSaveAppMeta);
 
         root.addView(appMetaCard);
-        setContentView(scroll);
+
+        return scroll;
+    }
+
+    private void openNotifyBandSettings() {
+        try {
+            broadcastConfigToNotify(false);
+            Intent openBs = new Intent("com.amazfit.balance2fix.OPEN_BAND_SETTINGS");
+            openBs.setPackage("com.mc.amazfit1");
+            openBs.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            sendBroadcast(openBs);
+        } catch (Throwable t) {
+            Toast.makeText(MainActivity.this, "無法開啟 BandSettingsActivity: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void readZeppTokenViaRoot() {
@@ -1243,10 +1471,16 @@ public class MainActivity extends Activity {
     }
 
     private void setZpkStatus(String msg, String colorHex) {
+        int color = Color.parseColor(colorHex);
         if (tvZpkProgress != null) {
             tvZpkProgress.setVisibility(View.VISIBLE);
             tvZpkProgress.setText(msg);
-            tvZpkProgress.setTextColor(Color.parseColor(colorHex));
+            tvZpkProgress.setTextColor(color);
+        }
+        if (tvHaZpkProgress != null) {
+            tvHaZpkProgress.setVisibility(View.VISIBLE);
+            tvHaZpkProgress.setText(msg);
+            tvHaZpkProgress.setTextColor(color);
         }
     }
 
