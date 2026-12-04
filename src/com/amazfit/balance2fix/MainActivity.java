@@ -48,6 +48,7 @@ public class MainActivity extends Activity {
     public static final String KEY_BT_UNLOCK = "enable_bt_unlock";
     public static final String KEY_VOIP_CALL_FIX = "enable_voip_call_fix";
     public static final String KEY_HA_BRIDGE_FIX = "enable_ha_bridge";
+    public static final String KEY_WHOSCALL_BRIDGE = "enable_whoscall_bridge";
     public static final String KEY_HA_URL = "ha_url";
     public static final String KEY_HA_TOKEN = "ha_token";
     public static final String KEY_HA_FILTER = "ha_light_filter";
@@ -74,6 +75,8 @@ public class MainActivity extends Activity {
     private Switch swBtUnlock;
     private Switch swVoipCall;
     private Switch swHaBridge;
+    private Switch swWhoscall;
+    private TextView tvWhoscallLast;
     private EditText etHaUrl;
     private EditText etHaToken;
     private EditText etHaFilter;
@@ -140,6 +143,15 @@ public class MainActivity extends Activity {
                     String colorHex = done ? (success ? "#81C784" : "#FF8A80") : "#4FC3F7";
                     setZpkStatus(zpkMsg, colorHex);
                 }
+            } else if (WhoscallCallerIdBridge.ACTION_WHOSCALL_CALLER_ID.equals(action)) {
+                String phone = intent.getStringExtra("phone");
+                String label = intent.getStringExtra("label");
+                if (tvWhoscallLast != null && label != null && !label.isEmpty()) {
+                    String p = (phone != null && !phone.isEmpty()) ? (phone + " → ") : "";
+                    tvWhoscallLast.setVisibility(View.VISIBLE);
+                    tvWhoscallLast.setText("● 最近攔截 Whoscall：" + p + label);
+                    tvWhoscallLast.setTextColor(Color.parseColor("#81C784"));
+                }
             }
         }
     };
@@ -172,6 +184,7 @@ public class MainActivity extends Activity {
         IntentFilter filter = new IntentFilter();
         filter.addAction(ACTION_STATUS_REPORT);
         filter.addAction(ACTION_ZPK_INSTALL_PROGRESS);
+        filter.addAction(WhoscallCallerIdBridge.ACTION_WHOSCALL_CALLER_ID);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(statusReceiver, filter, Context.RECEIVER_EXPORTED);
         } else {
@@ -236,6 +249,9 @@ public class MainActivity extends Activity {
         if (swHaBridge != null) {
             swHaBridge.setChecked(prefs.getBoolean(KEY_HA_BRIDGE_FIX, true));
         }
+        if (swWhoscall != null) {
+            swWhoscall.setChecked(prefs.getBoolean(KEY_WHOSCALL_BRIDGE, true));
+        }
         if (etHaUrl != null) {
             etHaUrl.setText(prefs.getString(KEY_HA_URL, ""));
         }
@@ -278,6 +294,7 @@ public class MainActivity extends Activity {
                 .putBoolean(KEY_BT_UNLOCK, swBtUnlock.isChecked())
                 .putBoolean(KEY_VOIP_CALL_FIX, swVoipCall != null ? swVoipCall.isChecked() : true)
                 .putBoolean(KEY_HA_BRIDGE_FIX, swHaBridge != null ? swHaBridge.isChecked() : true)
+                .putBoolean(KEY_WHOSCALL_BRIDGE, swWhoscall != null ? swWhoscall.isChecked() : true)
                 .putString(KEY_HA_URL, haUrl)
                 .putString(KEY_HA_TOKEN, haToken)
                 .putString(KEY_HA_FILTER, haFilter)
@@ -298,6 +315,7 @@ public class MainActivity extends Activity {
         intent.putExtra(KEY_BT_UNLOCK, prefs.getBoolean(KEY_BT_UNLOCK, true));
         intent.putExtra(KEY_VOIP_CALL_FIX, prefs.getBoolean(KEY_VOIP_CALL_FIX, true));
         intent.putExtra(KEY_HA_BRIDGE_FIX, prefs.getBoolean(KEY_HA_BRIDGE_FIX, true));
+        intent.putExtra(KEY_WHOSCALL_BRIDGE, prefs.getBoolean(KEY_WHOSCALL_BRIDGE, true));
         intent.putExtra(KEY_HA_URL, prefs.getString(KEY_HA_URL, ""));
         intent.putExtra(KEY_HA_TOKEN, prefs.getString(KEY_HA_TOKEN, ""));
         intent.putExtra(KEY_HA_FILTER, prefs.getString(KEY_HA_FILTER, ""));
@@ -600,6 +618,14 @@ public class MainActivity extends Activity {
                 "免安裝官方 Zepp App！讓手錶上的「HA 電燈」小程式透過 Notify 藍牙通道即時控制家中 Home Assistant 電燈",
                 swHaBridge
         ));
+        addSpacer(root, 10);
+
+        swWhoscall = new Switch(this);
+        root.addView(createSwitchCard(
+                "🛡️ Whoscall 陌生來電辨識轉傳手錶 (HFP + Telecom)",
+                "非聯絡人電信來電時，透過藍牙 HFP (+CLIP) 與系統 Telecom 將 Whoscall 辨識名稱／詐騙標籤直接顯示於手錶來電畫面與最近通話（需於 LSPosed 勾選 Whoscall 與 藍牙 作用域）",
+                swWhoscall
+        ));
 
         CompoundButton.OnCheckedChangeListener listener = new CompoundButton.OnCheckedChangeListener() {
             @Override
@@ -612,11 +638,20 @@ public class MainActivity extends Activity {
         swBtUnlock.setOnCheckedChangeListener(listener);
         swVoipCall.setOnCheckedChangeListener(listener);
         swHaBridge.setOnCheckedChangeListener(listener);
+        swWhoscall.setOnCheckedChangeListener(listener);
 
         addSpacer(root, 16);
-        root.addView(createSectionTitle("快速捷徑", "#80CBC4"));
+        root.addView(createSectionTitle("快速捷徑與測試", "#80CBC4"));
 
         LinearLayout quickCard = createCard("#18202C", "#2B3A4E");
+
+        tvWhoscallLast = new TextView(this);
+        tvWhoscallLast.setTextColor(Color.parseColor("#B0BEC5"));
+        tvWhoscallLast.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tvWhoscallLast.setPadding(0, 0, 0, dp(10));
+        tvWhoscallLast.setVisibility(View.GONE);
+        quickCard.addView(tvWhoscallLast);
+
         Button btnOpenSettingsOverview = createStyledButton("⚙️ 開啟 Notify「裝置 > 手環設定 > 設定」", "#37474F");
         btnOpenSettingsOverview.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -625,6 +660,41 @@ public class MainActivity extends Activity {
             }
         });
         quickCard.addView(btnOpenSettingsOverview);
+
+        addSpacer(quickCard, 10);
+
+        Button btnTestWhoscall = createStyledButton("🧪 測試 Whoscall 來電辨識通道 (注入測試號碼 0987654321)", "#4527A0");
+        btnTestWhoscall.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                long now = System.currentTimeMillis();
+                String[] targets = new String[]{
+                        "android",
+                        WhoscallCallerIdBridge.BLUETOOTH_PACKAGE,
+                        "com.mc.amazfit1",
+                        "com.amazfit.balance2fix"
+                };
+                for (String pkg : targets) {
+                    Intent test = new Intent(WhoscallCallerIdBridge.ACTION_WHOSCALL_CALLER_ID);
+                    test.setPackage(pkg);
+                    test.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                    test.putExtra("phone", "0987654321");
+                    test.putExtra("e164", "+886987654321");
+                    test.putExtra("label", "⚠️ 推銷測試 (推銷)");
+                    test.putExtra("type", "UNWANTED");
+                    test.putExtra("is_spam", true);
+                    test.putExtra("source", "self_test");
+                    test.putExtra("ts", now);
+                    sendBroadcast(test);
+                }
+                if (tvWhoscallLast != null) {
+                    tvWhoscallLast.setVisibility(View.VISIBLE);
+                    tvWhoscallLast.setText("✅ 已發送測試辨識資料給 藍牙 HFP / Telecom / Notify (0987654321 → ⚠️ 推銷測試 (推銷))");
+                    tvWhoscallLast.setTextColor(Color.parseColor("#81C784"));
+                }
+            }
+        });
+        quickCard.addView(btnTestWhoscall);
         root.addView(quickCard);
 
         return scroll;

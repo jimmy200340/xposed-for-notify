@@ -174,6 +174,18 @@ public final class HookBridge {
         }
     }
 
+    public static void hookMethod(Method method, MethodHook callback) {
+        if (method == null || callback == null) {
+            throw new IllegalArgumentException("method and callback must not be null");
+        }
+        Backend backend = sBackend;
+        if (backend == null) {
+            throw new IllegalStateException("HookBridge backend not initialized");
+        }
+        method.setAccessible(true);
+        backend.hookMethod(method, callback);
+    }
+
     public static void findAndHookMethod(Class<?> clazz, String methodName, Object... parameterTypesAndCallback) {
         if (clazz == null) {
             throw new IllegalArgumentException("clazz must not be null");

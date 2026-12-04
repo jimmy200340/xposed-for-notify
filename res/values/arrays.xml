@@ -4,5 +4,7 @@
         <item>com.mc.amazfit1</item>
         <item>android</item>
         <item>jp.naver.line.android</item>
+        <item>gogolook.callgogolook2</item>
+        <item>com.android.bluetooth</item>
     </string-array>
 </resources>

@@ -55,6 +55,7 @@ public class NotifyWeatherHook {
     private static volatile boolean sEnableBtUnlock = true;
     private static volatile boolean sEnableVoipCallFix = true;
     private static volatile boolean sEnableHaBridge = true;
+    private static volatile boolean sEnableWhoscallBridge = true;
     private static volatile String sHaUrl = "";
     private static volatile String sHaToken = "";
     private static volatile String sHaFilter = "";
@@ -85,6 +86,7 @@ public class NotifyWeatherHook {
     private static final String PREF_MOD_BT_UNLOCK = "balance2_mod_enable_bt_unlock";
     private static final String PREF_MOD_VOIP_CALL = "balance2_mod_enable_voip_call";
     private static final String PREF_MOD_HA_BRIDGE = "balance2_mod_enable_ha_bridge";
+    private static final String PREF_MOD_WHOSCALL = "balance2_mod_enable_whoscall";
     private static final String PREF_MOD_HA_URL = "balance2_mod_ha_url";
     private static final String PREF_MOD_HA_TOKEN = "balance2_mod_ha_token";
     private static final String PREF_MOD_HA_FILTER = "balance2_mod_ha_filter";
@@ -327,6 +329,7 @@ public class NotifyWeatherHook {
         hookHomeAssistantEndpointA0(cl);
         hookZeppDfuV5AppInstaller(cl);
         ZeppAppMetadataManager.hookZeppOsAppsStoreActivity(cl);
+        WhoscallCallerIdBridge.initForNotify(cl);
 
         logInfo("All hooks installed for " + packageName);
     }
@@ -364,6 +367,7 @@ public class NotifyWeatherHook {
                 if (sp.contains(PREF_MOD_BT_UNLOCK)) sEnableBtUnlock = sp.getBoolean(PREF_MOD_BT_UNLOCK, true);
                 if (sp.contains(PREF_MOD_VOIP_CALL)) sEnableVoipCallFix = sp.getBoolean(PREF_MOD_VOIP_CALL, true);
                 if (sp.contains(PREF_MOD_HA_BRIDGE)) sEnableHaBridge = sp.getBoolean(PREF_MOD_HA_BRIDGE, true);
+                if (sp.contains(PREF_MOD_WHOSCALL)) sEnableWhoscallBridge = sp.getBoolean(PREF_MOD_WHOSCALL, true);
                 if (sp.contains(PREF_MOD_HA_URL)) sHaUrl = sp.getString(PREF_MOD_HA_URL, "");
                 if (sp.contains(PREF_MOD_HA_TOKEN)) sHaToken = sp.getString(PREF_MOD_HA_TOKEN, "");
                 if (sp.contains(PREF_MOD_HA_FILTER)) sHaFilter = sp.getString(PREF_MOD_HA_FILTER, "");
@@ -407,6 +411,9 @@ public class NotifyWeatherHook {
                     if (xsp.contains(MainActivity.KEY_HA_BRIDGE_FIX)) {
                         sEnableHaBridge = xsp.getBoolean(MainActivity.KEY_HA_BRIDGE_FIX, sEnableHaBridge);
                     }
+                    if (xsp.contains(MainActivity.KEY_WHOSCALL_BRIDGE)) {
+                        sEnableWhoscallBridge = xsp.getBoolean(MainActivity.KEY_WHOSCALL_BRIDGE, sEnableWhoscallBridge);
+                    }
                     if (xsp.contains(MainActivity.KEY_HA_URL)) {
                         String u = xsp.getString(MainActivity.KEY_HA_URL, "");
                         if (u != null && !u.isEmpty()) sHaUrl = u;
@@ -439,6 +446,7 @@ public class NotifyWeatherHook {
             } catch (Throwable ignored) {
             }
             ZeppAppMetadataManager.updateConfig(sZeppAppToken, sZeppUserId, sZeppApiHost, sCustomAppNames);
+            WhoscallCallerIdBridge.setEnabled(sEnableWhoscallBridge);
             // 3. Also check Notify's Lyx7/Lux7 AGPS timestamp ("22d907dc-6606-4aac-ba8d-d6219402818e")
             Context appCtx = ctx != null ? ctx.getApplicationContext() : sAppContext;
             if (appCtx != null && cl != null) {
@@ -470,6 +478,7 @@ public class NotifyWeatherHook {
                 ed.putBoolean(PREF_MOD_BT_UNLOCK, sEnableBtUnlock);
                 ed.putBoolean(PREF_MOD_VOIP_CALL, sEnableVoipCallFix);
                 ed.putBoolean(PREF_MOD_HA_BRIDGE, sEnableHaBridge);
+                ed.putBoolean(PREF_MOD_WHOSCALL, sEnableWhoscallBridge);
                 ed.putString(PREF_MOD_HA_URL, sHaUrl != null ? sHaUrl : "");
                 ed.putString(PREF_MOD_HA_TOKEN, sHaToken != null ? sHaToken : "");
                 ed.putString(PREF_MOD_HA_FILTER, sHaFilter != null ? sHaFilter : "");
@@ -530,6 +539,7 @@ public class NotifyWeatherHook {
                                 registerConfigReceiverIfNeeded(ctx, cl);
                                 registerDebugReceiverIfNeeded(ctx, cl);
                                 registerVoipAudioAndHfpMonitorIfNeeded(ctx, cl);
+                                WhoscallCallerIdBridge.registerNotifyReceiver(ctx);
                                 loadRealLocationFromPrefs(cl);
                             }
                         }
@@ -555,6 +565,8 @@ public class NotifyWeatherHook {
                         sEnableBtUnlock = intent.getBooleanExtra(MainActivity.KEY_BT_UNLOCK, sEnableBtUnlock);
                         sEnableVoipCallFix = intent.getBooleanExtra(MainActivity.KEY_VOIP_CALL_FIX, sEnableVoipCallFix);
                         sEnableHaBridge = intent.getBooleanExtra(MainActivity.KEY_HA_BRIDGE_FIX, sEnableHaBridge);
+                        sEnableWhoscallBridge = intent.getBooleanExtra(MainActivity.KEY_WHOSCALL_BRIDGE, sEnableWhoscallBridge);
+                        WhoscallCallerIdBridge.setEnabled(sEnableWhoscallBridge);
                         if (intent.hasExtra(MainActivity.KEY_HA_URL)) {
                             String u = intent.getStringExtra(MainActivity.KEY_HA_URL);
                             sHaUrl = u != null ? u.trim() : "";
@@ -584,6 +596,7 @@ public class NotifyWeatherHook {
                             sCustomAppNames = cn != null ? cn : "";
                         }
                         ZeppAppMetadataManager.updateConfig(sZeppAppToken, sZeppUserId, sZeppApiHost, sCustomAppNames);
+            WhoscallCallerIdBridge.setEnabled(sEnableWhoscallBridge);
                         if (intent.hasExtra(MainActivity.KEY_AGPS_FORMAT)) {
                             int reqMode = intent.getIntExtra(MainActivity.KEY_AGPS_FORMAT, sAgpsFormatMode);
                             if (sWatchAgpsCapMask != 0L

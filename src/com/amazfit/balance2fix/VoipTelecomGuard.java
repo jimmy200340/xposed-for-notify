@@ -204,6 +204,7 @@ public final class VoipTelecomGuard {
         if (routeCtrlClass != null) {
             hookCallAudioRouteController(routeCtrlClass);
         }
+        WhoscallCallerIdBridge.initForTelecom(cl);
         return true;
     }
 

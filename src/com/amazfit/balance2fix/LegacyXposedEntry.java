@@ -109,6 +109,10 @@ public class LegacyXposedEntry implements IXposedHookLoadPackage {
             } catch (Throwable ignored) {
             }
             NotifyWeatherHook.initForPackage(pkg, lpparam.classLoader, appInfo);
+        } else if (WhoscallCallerIdBridge.WHOSCALL_PACKAGE.equals(pkg)) {
+            WhoscallCallerIdBridge.initForWhoscall(lpparam.classLoader);
+        } else if (WhoscallCallerIdBridge.BLUETOOTH_PACKAGE.equals(pkg)) {
+            WhoscallCallerIdBridge.initForBluetooth(lpparam.classLoader);
         } else if ("android".equals(pkg)) {
             VoipTelecomGuard.initForSystemServer(lpparam.classLoader);
         } else if ("com.android.server.telecom".equals(pkg)) {

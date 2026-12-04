@@ -133,6 +133,10 @@ public class ModernXposedEntry extends XposedModule {
         ClassLoader cl = param.getClassLoader();
         if (NotifyWeatherHook.TARGET_PACKAGE.equals(pkg)) {
             NotifyWeatherHook.initForPackage(pkg, cl, param.getApplicationInfo());
+        } else if (WhoscallCallerIdBridge.WHOSCALL_PACKAGE.equals(pkg)) {
+            WhoscallCallerIdBridge.initForWhoscall(cl);
+        } else if (WhoscallCallerIdBridge.BLUETOOTH_PACKAGE.equals(pkg)) {
+            WhoscallCallerIdBridge.initForBluetooth(cl);
         } else if ("android".equals(pkg)) {
             VoipTelecomGuard.initForSystemServer(cl);
         } else if ("com.android.server.telecom".equals(pkg)) {
