@@ -56,7 +56,7 @@ public class MainActivity extends Activity {
     public static final String KEY_ZEPP_USER_ID = "zepp_user_id";
     public static final String KEY_ZEPP_API_HOST = "zepp_api_host";
     public static final String KEY_CUSTOM_APP_NAMES = "custom_app_names";
-    public static final String KEY_AGPS_FORMAT = "agps_format_mode"; // 2 = EPO (0x8C/8D/8E Balance 2), 3 = LTO (0x8B)
+    public static final String KEY_AGPS_FORMAT = "agps_format_mode"; // 5 = ELPO (0x95~0x98, auto-fallback EPO), 2 = EPO (0x8C~0x8E)
     public static final String KEY_AGPS_MIGRATED_EPO_V1 = "agps_migrated_epo_v1";
     public static final String KEY_AGPS_LAST_UPDATE = "agps_last_update_ms";
     public static final String KEY_AGPS_EXPIRE = "agps_expire_ms";
@@ -231,8 +231,8 @@ public class MainActivity extends Activity {
     private void loadPrefsIntoUI() {
         SharedPreferences prefs = getSafePrefs();
         if (!prefs.getBoolean(KEY_AGPS_MIGRATED_EPO_V1, false)) {
-            int curFmt = prefs.getInt(KEY_AGPS_FORMAT, 2);
-            if (curFmt == 3 || curFmt == 4) curFmt = 2;
+            int curFmt = prefs.getInt(KEY_AGPS_FORMAT, 5);
+            if (curFmt != 2 && curFmt != 5) curFmt = 5;
             prefs.edit()
                     .putInt(KEY_AGPS_FORMAT, curFmt)
                     .putBoolean(KEY_AGPS_MIGRATED_EPO_V1, true)
@@ -323,7 +323,9 @@ public class MainActivity extends Activity {
         intent.putExtra(KEY_ZEPP_USER_ID, prefs.getString(KEY_ZEPP_USER_ID, ""));
         intent.putExtra(KEY_ZEPP_API_HOST, prefs.getString(KEY_ZEPP_API_HOST, ""));
         intent.putExtra(KEY_CUSTOM_APP_NAMES, prefs.getString(KEY_CUSTOM_APP_NAMES, ""));
-        intent.putExtra(KEY_AGPS_FORMAT, prefs.getInt(KEY_AGPS_FORMAT, 2));
+        int fmt = prefs.getInt(KEY_AGPS_FORMAT, 5);
+        if (fmt != 2 && fmt != 5) fmt = 5;
+        intent.putExtra(KEY_AGPS_FORMAT, fmt);
         sendBroadcast(intent);
         if (showToast) {
             Toast.makeText(this, "已即時同步設定至 Notify for Amazfit", Toast.LENGTH_SHORT).show();
@@ -591,7 +593,7 @@ public class MainActivity extends Activity {
         swAgps = new Switch(this);
         root.addView(createSwitchCard(
                 "🛰️ AGPS 星曆更新修正與選單 (GPS Hook)",
-                "修復 Zepp OS 6 AGPS 傳輸延遲 (移除 600ms/包 限速並啟用 EPO 封裝)，並於「裝置 > 手環設定 > 設定」新增 AGPS 更新選單",
+                "修復 Zepp OS 6 AGPS 傳輸延遲 (支援官方 ELPO 0x95~0x98 與 EPO 0x8C~0x8E 封裝)，並於「裝置 > 手環設定 > 設定」新增 AGPS 更新選單",
                 swAgps
         ));
         addSpacer(root, 10);
@@ -732,16 +734,41 @@ public class MainActivity extends Activity {
         tvAgpsProgress.setVisibility(View.GONE);
         agpsCard.addView(tvAgpsProgress);
 
-        Button btnOneClickAgps = createStyledButton("🚀 立即一鍵下載並更新 AGPS (Zepp OS 6 EPO)", "#1E88E5");
-        btnOneClickAgps.setOnClickListener(new View.OnClickListener() {
+        Button btnOneClickElpo = createStyledButton("🚀 一鍵更新 AGPS (Zepp 官方 ELPO，自動回退 EPO)", "#1E88E5");
+        btnOneClickElpo.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 if (!swAgps.isChecked()) {
                     Toast.makeText(MainActivity.this, "請先到「總覽」分頁開啟「AGPS 星曆更新修正與選單」開關", Toast.LENGTH_SHORT).show();
                     return;
                 }
+                getSafePrefs().edit().putInt(KEY_AGPS_FORMAT, 5).apply();
+                makePrefsWorldReadable();
                 tvAgpsProgress.setVisibility(View.VISIBLE);
-                tvAgpsProgress.setText("⏳ 正在通知 Notify 背景下載最新 Zepp OS 6 EPO 星曆並高速傳送至手錶...");
+                tvAgpsProgress.setText("⏳ 正在通知 Notify 背景下載最新 Zepp 官方 ELPO 星曆（無 Token 自動改 EPO）...");
+                Intent intent = new Intent(ACTION_ONE_CLICK_AGPS);
+                intent.setPackage("com.mc.amazfit1");
+                intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                intent.putExtra(KEY_AGPS_FORMAT, 5);
+                sendBroadcast(intent);
+            }
+        });
+        agpsCard.addView(btnOneClickElpo);
+
+        addSpacer(agpsCard, 10);
+
+        Button btnOneClickEpo = createStyledButton("🛰️ 一鍵更新 AGPS (FreeMyBand EPO，免 Token)", "#00897B");
+        btnOneClickEpo.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!swAgps.isChecked()) {
+                    Toast.makeText(MainActivity.this, "請先到「總覽」分頁開啟「AGPS 星曆更新修正與選單」開關", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                getSafePrefs().edit().putInt(KEY_AGPS_FORMAT, 2).apply();
+                makePrefsWorldReadable();
+                tvAgpsProgress.setVisibility(View.VISIBLE);
+                tvAgpsProgress.setText("⏳ 正在通知 Notify 背景下載最新 FreeMyBand EPO 星曆並高速傳送至手錶...");
                 Intent intent = new Intent(ACTION_ONE_CLICK_AGPS);
                 intent.setPackage("com.mc.amazfit1");
                 intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
@@ -749,7 +776,7 @@ public class MainActivity extends Activity {
                 sendBroadcast(intent);
             }
         });
-        agpsCard.addView(btnOneClickAgps);
+        agpsCard.addView(btnOneClickEpo);
 
         addSpacer(agpsCard, 10);
 
@@ -768,7 +795,10 @@ public class MainActivity extends Activity {
 
         LinearLayout tipCard = createCard("#151D28", "#243244");
         TextView tvTip = new TextView(this);
-        tvTip.setText("💡 說明\n• Balance 2 (Zepp OS 6) 硬體採用 EPO 星曆格式 (0x8C/0x8D/0x8E)。\n• 本模組會自動略過舊版 600ms/包 限速並修正 12% 寫入卡住問題，完整傳送約需數秒。\n• 若手錶藍牙未連線，請先確認 Notify 主頁顯示已連線再按下更新。");
+        tvTip.setText("💡 說明\n"
+                + "• Balance 2 (Zepp OS 6, Airoha GNSS) 支援 ELPO (0x95~0x98) 與 EPO (0x8C~0x8E)，硬體不支援舊版 Broadcom LTO (0x8B)。\n"
+                + "• ELPO 為達發 (Airoha) 新一代四星系獨立星曆（GPS/GLONASS/Galileo/北斗），官方 Zepp App 優先採用；需先於「小程式」分頁完成 Zepp Token 讀取，未設定或失敗時會自動無縫回退至 EPO。\n"
+                + "• 本模組會自動略過舊版 600ms/包 限速並修正 12% 寫入卡住問題，完整傳送約需數秒。");
         tvTip.setTextColor(Color.parseColor("#90A4AE"));
         tvTip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         tipCard.addView(tvTip);

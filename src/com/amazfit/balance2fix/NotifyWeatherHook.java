@@ -63,7 +63,11 @@ public class NotifyWeatherHook {
     private static volatile String sZeppUserId = "";
     private static volatile String sZeppApiHost = "";
     private static volatile String sCustomAppNames = "";
-    private static volatile int sAgpsFormatMode = 2; // 2 = EPO (0x8C/0x8D/0x8E, verified Balance 2 bitmask 0x000F1C00), 3 = 7d LTO (0x8B), 4 = 2d LTO
+    public static final int AGPS_MODE_EPO = 2;  // FreeMyBand EPO (0x8C/0x8D/0x8E)
+    public static final int AGPS_MODE_ELPO = 5; // Official Zepp Cloud ELPO (0x95/0x96/0x97/0x98), auto-fallback to EPO
+    private static volatile int sAgpsFormatMode = AGPS_MODE_ELPO;
+    private static volatile String sLastPackedAgpsLabel = "ELPO/EPO";
+    private static volatile long sLastPackedAgpsExpireMs = 0L;
     private static volatile long sAgpsLastUpdateMs = 0L;
     private static volatile long sAgpsExpireMs = 0L;
     private static volatile boolean sConfigReceiverRegistered = false;
@@ -376,12 +380,10 @@ public class NotifyWeatherHook {
                 if (sp.contains(PREF_MOD_ZEPP_API_HOST)) sZeppApiHost = sp.getString(PREF_MOD_ZEPP_API_HOST, "");
                 if (sp.contains(PREF_MOD_CUSTOM_APP_NAMES)) sCustomAppNames = sp.getString(PREF_MOD_CUSTOM_APP_NAMES, "");
                 if (sp.contains(PREF_MOD_AGPS_FORMAT)) {
-                    sAgpsFormatMode = sp.getInt(PREF_MOD_AGPS_FORMAT, 2);
+                    sAgpsFormatMode = normalizeAgpsMode(sp.getInt(PREF_MOD_AGPS_FORMAT, AGPS_MODE_ELPO));
                 }
                 if (!sp.getBoolean(PREF_AGPS_MIGRATED_EPO_V1, false)) {
-                    if (sAgpsFormatMode == 3 || sAgpsFormatMode == 4) {
-                        sAgpsFormatMode = 2;
-                    }
+                    sAgpsFormatMode = normalizeAgpsMode(sAgpsFormatMode);
                     sp.edit()
                             .putInt(PREF_MOD_AGPS_FORMAT, sAgpsFormatMode)
                             .putBoolean(PREF_AGPS_MIGRATED_EPO_V1, true)
@@ -598,12 +600,12 @@ public class NotifyWeatherHook {
                         ZeppAppMetadataManager.updateConfig(sZeppAppToken, sZeppUserId, sZeppApiHost, sCustomAppNames);
             WhoscallCallerIdBridge.setEnabled(sEnableWhoscallBridge);
                         if (intent.hasExtra(MainActivity.KEY_AGPS_FORMAT)) {
-                            int reqMode = intent.getIntExtra(MainActivity.KEY_AGPS_FORMAT, sAgpsFormatMode);
+                            int reqMode = normalizeAgpsMode(intent.getIntExtra(MainActivity.KEY_AGPS_FORMAT, sAgpsFormatMode));
                             if (sWatchAgpsCapMask != 0L
-                                    && ((sWatchAgpsCapMask & (1L << 9)) == 0L)
+                                    && ((sWatchAgpsCapMask & (0xFL << 16)) == 0L)
                                     && ((sWatchAgpsCapMask & (0x7L << 10)) != 0L)
-                                    && (reqMode == 3 || reqMode == 4)) {
-                                reqMode = 2;
+                                    && reqMode == AGPS_MODE_ELPO) {
+                                reqMode = AGPS_MODE_EPO;
                             }
                             sAgpsFormatMode = reqMode;
                         }
@@ -698,7 +700,7 @@ public class NotifyWeatherHook {
                         return;
                     }
                     if (MainActivity.ACTION_ONE_CLICK_AGPS.equals(action)) {
-                        final int mode = intent.getIntExtra(MainActivity.KEY_AGPS_FORMAT, sAgpsFormatMode);
+                        final int mode = normalizeAgpsMode(intent.getIntExtra(MainActivity.KEY_AGPS_FORMAT, sAgpsFormatMode));
                         sAgpsFormatMode = mode;
                         saveModuleConfigToNotifyPrefs(cl);
                         new Thread(() -> runOneClickAgpsUpdateInService(ctx, cl, mode), "Balance2Fix-OneClickAgps").start();
@@ -2531,9 +2533,8 @@ public class NotifyWeatherHook {
                         if (!isAgpsFixEnabled(cl)) return;
                         Integer res = (Integer) param.getResult();
                         if (res == null || res == 1) {
-                            int fixed = (sAgpsFormatMode == 3 || sAgpsFormatMode == 4) ? sAgpsFormatMode : 2;
-                            param.setResult(fixed);
-                            logInfo("[UpdateFirmwareActivity.p0] Overrode legacy CEP (1) -> " + fixed + " (Zepp OS 6 EPO/LTO)");
+                            param.setResult(AGPS_MODE_EPO);
+                            logInfo("[UpdateFirmwareActivity.p0] Overrode legacy CEP (1) -> 2 (Zepp OS 6 UIHH ELPO/EPO)");
                         }
                     }
                 });
@@ -2625,7 +2626,7 @@ public class NotifyWeatherHook {
                         }
                     }
                 });
-                logInfo("Hooked " + uvClass.getName() + "." + agpsPackMethod + "(Context) for Zepp OS 6 LTO/EPO UIHH packaging");
+                logInfo("Hooked " + uvClass.getName() + "." + agpsPackMethod + "(Context) for Zepp OS 6 ELPO/EPO UIHH packaging");
             }
 
             // 4. Hook auto-resolved agpsPackerClass.<sendMethod> (BLEManager, File, s6) to request HIGH connection priority, log MTU, and track progress
@@ -3066,10 +3067,10 @@ public class NotifyWeatherHook {
                 boolean elpo = (watchCapMask & (0xFL << 16)) != 0L;
                 logInfo("[AGPS-0x0A] Watch AGPS capability bitmask=0x" + Long.toHexString(watchCapMask)
                         + " (LTO_0x8B=" + lto + ", EPO_0x8C_8E=" + epo + ", ELPO_0x95_98=" + elpo + ")");
-                if (!lto && epo && (sAgpsFormatMode == 3 || sAgpsFormatMode == 4)) {
-                    sAgpsFormatMode = 2;
+                if (!elpo && epo && sAgpsFormatMode == AGPS_MODE_ELPO) {
+                    sAgpsFormatMode = AGPS_MODE_EPO;
                     saveModuleConfigToNotifyPrefs(cl);
-                    logInfo("[AGPS-0x0A] Auto-switched AGPS mode -> 2 (EPO), because watch does not support LTO (0x8B)");
+                    logInfo("[AGPS-0x0A] Auto-switched AGPS mode -> 2 (EPO), because watch does not support ELPO (0x95~0x98)");
                 }
             }
             if (watchUpdMs > 0L || watchExpMs > 0L) {
@@ -3082,8 +3083,8 @@ public class NotifyWeatherHook {
                     sAgpsLastUpdateMs = watchUpdMs;
                     changed = true;
                 }
-                if (watchExpMs > 0L && (sAgpsExpireMs <= 0L || watchUpdMs >= sAgpsLastUpdateMs
-                        || (System.currentTimeMillis() - sLastCompletedAgpsTransferMs > 180_000L))) {
+                if (watchExpMs > 0L && watchExpMs > watchUpdMs + (12L * 3600L * 1000L)
+                        && (sAgpsExpireMs <= 0L || watchExpMs > sAgpsExpireMs)) {
                     sAgpsExpireMs = watchExpMs;
                     changed = true;
                 }
@@ -3234,8 +3235,12 @@ public class NotifyWeatherHook {
         long now = System.currentTimeMillis();
         sLastCompletedAgpsTransferMs = now;
         sAgpsLastUpdateMs = now;
-        long validDays = (sAgpsFormatMode == 4) ? 2L : 7L;
-        sAgpsExpireMs = now + validDays * 24L * 3600L * 1000L;
+        if (sLastPackedAgpsExpireMs > now + (12L * 3600L * 1000L)) {
+            sAgpsExpireMs = sLastPackedAgpsExpireMs;
+        } else {
+            long validDays = (sLastPackedAgpsLabel != null && sLastPackedAgpsLabel.contains("ELPO")) ? 7L : 3L;
+            sAgpsExpireMs = now + validDays * 24L * 3600L * 1000L;
+        }
 
         saveModuleConfigToNotifyPrefs(cl);
 
@@ -3332,6 +3337,18 @@ public class NotifyWeatherHook {
         }
     }
 
+    private static int normalizeAgpsMode(int mode) {
+        return (mode == AGPS_MODE_EPO) ? AGPS_MODE_EPO : AGPS_MODE_ELPO;
+    }
+
+    private static boolean hasZeppAppToken() {
+        return sZeppAppToken != null && !sZeppAppToken.trim().isEmpty();
+    }
+
+    private static boolean watchSupportsElpo() {
+        return sWatchAgpsCapMask == 0L || (sWatchAgpsCapMask & (0xFL << 16)) != 0L;
+    }
+
     private static boolean uihhMatchesDesiredMode(byte[] uihBytes, int desiredMode) {
         if (uihBytes == null || uihBytes.length < 42) return false;
         if (uihBytes[0] != 0x55 || uihBytes[1] != 0x49 || uihBytes[2] != 0x48 || uihBytes[3] != 0x48) {
@@ -3339,6 +3356,7 @@ public class NotifyWeatherHook {
         }
         boolean hasLto = false;
         boolean hasEpo = false;
+        boolean hasElpo = false;
         int pos = 32;
         while (pos + 10 <= uihBytes.length) {
             if (uihBytes[pos] != 0x01) break;
@@ -3349,28 +3367,31 @@ public class NotifyWeatherHook {
                     | ((uihBytes[pos + 5] & 0xFF) << 24);
             if (itemLen <= 0 || pos + 10 + itemLen > uihBytes.length) break;
             if (tag == 0x8B) hasLto = true;
-            if (tag == 0x8C || tag == 0x8D || tag == 0x8E) hasEpo = true;
+            if (tag == 0x8C || tag == 0x8D || tag == 0x8E || tag == 0x8F) hasEpo = true;
+            if (tag == 0x95 || tag == 0x96 || tag == 0x97 || tag == 0x98 || tag == 0x99) hasElpo = true;
             pos += 10 + itemLen;
         }
-        if (desiredMode == 2) {
-            return hasEpo && !hasLto;
+        if (hasLto) return false; // Balance 2 does not support LTO (0x8B)
+        if (desiredMode == AGPS_MODE_ELPO) {
+            if (watchSupportsElpo() && hasZeppAppToken()) {
+                return hasElpo;
+            }
+            return hasElpo || hasEpo;
         }
-        return hasLto;
+        return hasEpo && !hasElpo;
     }
 
     /**
-     * Reads cacheDir/agps.bin (or downloads fresh EPO/LTO zip if missing/stale/wrong format),
-     * extracts EPO_*.DAT or lto*.brm, wraps in UIHH container (cacheDir/uih.bin), and returns it.
+     * Reads cacheDir/agps.bin (or downloads fresh ELPO/EPO zip if missing/stale/wrong format),
+     * extracts ELPO (0x95~0x98) or EPO (0x8C~0x8E), wraps in UIHH container (cacheDir/uih.bin), and returns it.
      */
     private static java.io.File prepareZeppOs6AgpsUihFile(Context ctx, ClassLoader cl) throws Exception {
         if (ctx == null) ctx = sAppContext;
         if (ctx == null) return null;
 
-        if (sWatchAgpsCapMask != 0L
-                && ((sWatchAgpsCapMask & (1L << 9)) == 0L)
-                && ((sWatchAgpsCapMask & (0x7L << 10)) != 0L)
-                && (sAgpsFormatMode == 3 || sAgpsFormatMode == 4)) {
-            sAgpsFormatMode = 2;
+        sAgpsFormatMode = normalizeAgpsMode(sAgpsFormatMode);
+        if (!watchSupportsElpo() && sAgpsFormatMode == AGPS_MODE_ELPO) {
+            sAgpsFormatMode = AGPS_MODE_EPO;
             saveModuleConfigToNotifyPrefs(cl);
             logInfo("[AGPS] Enforced EPO mode (2) per watch capability bitmask 0x" + Long.toHexString(sWatchAgpsCapMask));
         }
@@ -3394,7 +3415,7 @@ public class NotifyWeatherHook {
                         }
                         return uihBin;
                     } else {
-                        logInfo("[AGPS] Cached agps.bin UIHH does NOT match desired mode=" + sAgpsFormatMode + " (stale 0x8B LTO cache?) -> re-downloading fresh EPO/LTO");
+                        logInfo("[AGPS] Cached agps.bin UIHH does NOT match desired mode=" + sAgpsFormatMode + " -> re-downloading fresh ELPO/EPO");
                     }
                 } else if (rawBytes[0] == 0x50 && rawBytes[1] == 0x4B && rawBytes[2] == 0x03 && rawBytes[3] == 0x04) {
                     // Case 2: ZIP archive ("PK\x03\x04")
@@ -3403,29 +3424,131 @@ public class NotifyWeatherHook {
                         writeAllBytes(uihBin, packed);
                         return uihBin;
                     }
-                    logInfo("[AGPS] agps.bin ZIP did not contain matching EPO/LTO entries -> downloading fresh package");
-                } else if (sAgpsFormatMode != 2) {
-                    // Case 3: Raw .brm file (only valid for LTO modes, NOT EPO mode)
-                    logInfo("[AGPS] agps.bin is raw BRM binary (" + rawBytes.length + " bytes) -> wrapping in UIHH (0x8B)");
-                    java.util.LinkedHashMap<Byte, byte[]> map = new java.util.LinkedHashMap<>();
-                    map.put((byte) 0x8B, rawBytes);
-                    byte[] packed = buildUihhContainerBytes(cl, map);
-                    if (packed != null && packed.length > 32) {
-                        writeAllBytes(uihBin, packed);
-                        return uihBin;
-                    }
+                    logInfo("[AGPS] agps.bin ZIP did not contain matching ELPO/EPO entries -> downloading fresh package");
                 }
             }
         }
 
-        // Case 4: agps.bin missing, stale, or wrong format -> automatically download fresh EPO/LTO package from unlock.freemyband.com
+        // Case 3: agps.bin missing, stale, or wrong format -> automatically download fresh ELPO (Zepp Cloud) or EPO (FreeMyBand)
         logInfo("[AGPS] Downloading fresh Zepp OS 6 AGPS package (mode=" + sAgpsFormatMode + ")...");
         return downloadAndPackAgpsUihFile(ctx, cl, sAgpsFormatMode);
     }
 
     private static java.io.File downloadAndPackAgpsUihFile(Context ctx, ClassLoader cl, int mode) throws Exception {
-        int webVersion = (mode == 2) ? 2 : 3;
-        String pageUrl = "https://unlock.freemyband.com/agps.html?v=" + webVersion;
+        int normalized = normalizeAgpsMode(mode);
+        if (normalized == AGPS_MODE_ELPO) {
+            if (!watchSupportsElpo()) {
+                logInfo("[AGPS-ELPO] Watch bitmask 0x" + Long.toHexString(sWatchAgpsCapMask) + " lacks ELPO -> using EPO");
+            } else if (!hasZeppAppToken()) {
+                logInfo("[AGPS-ELPO] Zepp App Token not configured -> falling back to FreeMyBand EPO (0x8C/0x8D/0x8E)");
+            } else {
+                try {
+                    return downloadAndPackElpoUihFile(ctx, cl);
+                } catch (Throwable t) {
+                    logError("[AGPS-ELPO] Zepp Cloud ELPO download failed, falling back to FreeMyBand EPO", t);
+                }
+            }
+        }
+        return downloadAndPackEpoUihFile(ctx, cl);
+    }
+
+    /**
+     * Downloads official Zepp Cloud ELPO ZIP via /apps/{appName}/fileTypes/ELPO/files
+     * (identical to official Zepp app Llak.R / Llak.C / Lr5v.r) and packs supported
+     * tags 0x95 (GPS), 0x96 (GLO), 0x97 (GAL), 0x98 (BDS) into Zepp OS 6 UIHH container.
+     */
+    private static java.io.File downloadAndPackElpoUihFile(Context ctx, ClassLoader cl) throws Exception {
+        String token = sZeppAppToken != null ? sZeppAppToken.trim() : "";
+        if (token.isEmpty()) {
+            throw new java.io.IOException("Missing Zepp App Token");
+        }
+        java.util.LinkedHashSet<String> hosts = new java.util.LinkedHashSet<>();
+        if (sZeppApiHost != null && !sZeppApiHost.trim().isEmpty()) {
+            String h = sZeppApiHost.trim();
+            while (h.endsWith("/")) h = h.substring(0, h.length() - 1);
+            if (!h.startsWith("http://") && !h.startsWith("https://")) h = "https://" + h;
+            hosts.add(h);
+        }
+        hosts.add("https://api-mifit-us2.zepp.com");
+        hosts.add("https://api-mifit-sg2.zepp.com");
+        hosts.add("https://api-mifit-de2.zepp.com");
+        hosts.add("https://api-mifit-cn3.zepp.com");
+        hosts.add("https://api-mifit.zepp.com");
+
+        String[] appNames = new String[]{"com.huami.midong", "com.xiaomi.hm.health"};
+        String uid = sZeppUserId != null ? sZeppUserId.trim() : "";
+        String country = Locale.getDefault().getCountry();
+        if (country == null || country.isEmpty()) country = "TW";
+        String lang = Locale.getDefault().toString();
+        if (lang == null || lang.isEmpty()) lang = "zh_TW";
+
+        String elpoFileUrl = null;
+        String elpoYesterdayUrl = null;
+        Exception lastErr = null;
+
+        outer:
+        for (String host : hosts) {
+            for (String appName : appNames) {
+                String apiUrl = host + "/apps/" + appName + "/fileTypes/ELPO/files?v=2.0"
+                        + "&lang=" + java.net.URLEncoder.encode(lang, "UTF-8")
+                        + "&country=" + java.net.URLEncoder.encode(country, "UTF-8")
+                        + "&device=android_" + Build.VERSION.SDK_INT
+                        + (uid.isEmpty() ? "" : ("&userid=" + java.net.URLEncoder.encode(uid, "UTF-8")));
+                try {
+                    logInfo("[AGPS-ELPO] Querying Zepp ELPO API: " + host + "/apps/" + appName + "/fileTypes/ELPO/files");
+                    byte[] respBytes = httpGetZeppApiBytes(apiUrl, token, appName);
+                    String respStr = new String(respBytes, StandardCharsets.UTF_8).trim();
+                    if (respStr.startsWith("[")) {
+                        org.json.JSONArray arr = new org.json.JSONArray(respStr);
+                        for (int i = 0; i < arr.length(); i++) {
+                            org.json.JSONObject item = arr.optJSONObject(i);
+                            if (item == null) continue;
+                            String fu = item.optString("fileUrl", "").trim();
+                            String yu = item.optString("yesterdayFileUrl", "").trim();
+                            if (!fu.isEmpty()) {
+                                elpoFileUrl = fu;
+                                elpoYesterdayUrl = yu;
+                                logInfo("[AGPS-ELPO] Resolved ELPO fileUrl from " + host + ": " + elpoFileUrl);
+                                break outer;
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    lastErr = e;
+                    logInfo("[AGPS-ELPO] " + host + " (" + appName + ") failed: " + e.getMessage());
+                }
+            }
+        }
+
+        if (elpoFileUrl == null || elpoFileUrl.isEmpty()) {
+            throw (lastErr != null) ? lastErr : new java.io.IOException("No ELPO fileUrl returned by Zepp API");
+        }
+
+        byte[] zipBytes;
+        try {
+            logInfo("[AGPS-ELPO] Downloading ELPO ZIP: " + elpoFileUrl);
+            zipBytes = httpGetBytes(elpoFileUrl, null);
+        } catch (Exception primaryErr) {
+            if (elpoYesterdayUrl != null && !elpoYesterdayUrl.isEmpty()) {
+                logInfo("[AGPS-ELPO] Primary fileUrl failed, trying yesterdayFileUrl: " + elpoYesterdayUrl);
+                zipBytes = httpGetBytes(elpoYesterdayUrl, null);
+            } else {
+                throw primaryErr;
+            }
+        }
+        logInfo("[AGPS-ELPO] Downloaded ELPO ZIP: " + zipBytes.length + " bytes");
+
+        byte[] uihBytes = packAgpsZipBytesToUihh(cl, zipBytes, AGPS_MODE_ELPO);
+        if (uihBytes == null || uihBytes.length <= 32) {
+            throw new java.io.IOException("Failed to pack ELPO UIHH container from ZIP (" + elpoFileUrl + ")");
+        }
+
+        sLastPackedAgpsLabel = "Zepp 官方 ELPO (0x95~0x98)";
+        return writePackedAgpsFiles(ctx, uihBytes, zipBytes, AGPS_MODE_ELPO);
+    }
+
+    private static java.io.File downloadAndPackEpoUihFile(Context ctx, ClassLoader cl) throws Exception {
+        String pageUrl = "https://unlock.freemyband.com/agps.html?v=2";
         String html = new String(httpGetBytes(pageUrl, "https://unlock.freemyband.com/"), StandardCharsets.UTF_8);
 
         String zipRelPath = null;
@@ -3436,23 +3559,26 @@ public class NotifyWeatherHook {
         if (zipRelPath == null || zipRelPath.isEmpty()) {
             java.text.SimpleDateFormat df = new java.text.SimpleDateFormat("yy-MM-dd", Locale.US);
             String datePart = df.format(new java.util.Date());
-            zipRelPath = (webVersion == 2)
-                    ? ("/huamifw/epo_" + datePart + ".zip")
-                    : ("/huamifw/lto_" + datePart + ".zip");
+            zipRelPath = "/huamifw/epo_" + datePart + ".zip";
         }
         String fullZipUrl = zipRelPath.startsWith("http")
                 ? zipRelPath
                 : ("https://unlock.freemyband.com" + (zipRelPath.startsWith("/") ? "" : "/") + zipRelPath);
 
-        logInfo("[AGPS] Downloading AGPS ZIP from: " + fullZipUrl);
+        logInfo("[AGPS-EPO] Downloading EPO ZIP from: " + fullZipUrl);
         byte[] zipBytes = httpGetBytes(fullZipUrl, pageUrl);
-        logInfo("[AGPS] Downloaded AGPS ZIP: " + zipBytes.length + " bytes");
+        logInfo("[AGPS-EPO] Downloaded EPO ZIP: " + zipBytes.length + " bytes");
 
-        byte[] uihBytes = packAgpsZipBytesToUihh(cl, zipBytes, mode);
+        byte[] uihBytes = packAgpsZipBytesToUihh(cl, zipBytes, AGPS_MODE_EPO);
         if (uihBytes == null || uihBytes.length <= 32) {
-            throw new java.io.IOException("Failed to pack UIHH container from downloaded ZIP (" + fullZipUrl + ")");
+            throw new java.io.IOException("Failed to pack EPO UIHH container from downloaded ZIP (" + fullZipUrl + ")");
         }
 
+        sLastPackedAgpsLabel = "Zepp OS 6 EPO (0x8C~0x8E)";
+        return writePackedAgpsFiles(ctx, uihBytes, zipBytes, AGPS_MODE_EPO);
+    }
+
+    private static java.io.File writePackedAgpsFiles(Context ctx, byte[] uihBytes, byte[] zipBytes, int mode) throws java.io.IOException {
         java.io.File agpsBin = new java.io.File(ctx.getCacheDir(), "agps.bin");
         java.io.File uihBin = new java.io.File(ctx.getCacheDir(), "uih.bin");
         java.io.File agpsZip = new java.io.File(ctx.getCacheDir(), "agps.zip");
@@ -3462,13 +3588,33 @@ public class NotifyWeatherHook {
         // CRITICAL: Notify v24.1.1 Ley.a() checks Lsv.e(ctx).exists() (= cacheDir/agps.zip) BEFORE calling Lsv.c()!
         // Without agps.zip on disk, Ley.a() silently aborts with firmwareKO and the UI stalls forever at 12%.
         writeAllBytes(agpsZip, zipBytes);
-        logInfo("[AGPS] Wrote UIHH container (" + uihBytes.length + " bytes, mode=" + mode + ") to " + uihBin.getAbsolutePath()
-                + " and agps.zip (" + zipBytes.length + " bytes)");
+        logInfo("[AGPS] Wrote UIHH container (" + uihBytes.length + " bytes, mode=" + mode + ", label=" + sLastPackedAgpsLabel
+                + ") to " + uihBin.getAbsolutePath() + " and agps.zip (" + zipBytes.length + " bytes)");
         return uihBin;
+    }
+
+    private static boolean isTagAllowedByWatchMask(int tag) {
+        if (sWatchAgpsCapMask == 0L) {
+            // Default Balance 2 supported set: EPO 0x8C..0x8E and ELPO 0x95..0x98
+            return (tag >= 0x8C && tag <= 0x8E) || (tag >= 0x95 && tag <= 0x98);
+        }
+        switch (tag) {
+            case 0x8C: return (sWatchAgpsCapMask & (1L << 10)) != 0L;
+            case 0x8D: return (sWatchAgpsCapMask & (1L << 11)) != 0L;
+            case 0x8E: return (sWatchAgpsCapMask & (1L << 12)) != 0L;
+            case 0x8F: return (sWatchAgpsCapMask & (1L << 13)) != 0L;
+            case 0x95: return (sWatchAgpsCapMask & (1L << 16)) != 0L;
+            case 0x96: return (sWatchAgpsCapMask & (1L << 17)) != 0L;
+            case 0x97: return (sWatchAgpsCapMask & (1L << 18)) != 0L;
+            case 0x98: return (sWatchAgpsCapMask & (1L << 19)) != 0L;
+            case 0x99: return (sWatchAgpsCapMask & (1L << 20)) != 0L;
+            default: return false;
+        }
     }
 
     private static byte[] packAgpsZipBytesToUihh(ClassLoader cl, byte[] zipBytes, int mode) throws Exception {
         java.util.Map<String, byte[]> entries = new java.util.LinkedHashMap<>();
+        byte[] manifestBytes = null;
         try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(zipBytes))) {
             java.util.zip.ZipEntry ze;
             byte[] buf = new byte[8192];
@@ -3480,57 +3626,137 @@ public class NotifyWeatherHook {
                 while ((n = zis.read(buf)) > 0) {
                     baos.write(buf, 0, n);
                 }
-                entries.put(name, baos.toByteArray());
+                byte[] fileData = baos.toByteArray();
+                if ("MANIFEST.MF".equalsIgnoreCase(name)) {
+                    manifestBytes = fileData;
+                } else {
+                    entries.put(name, fileData);
+                }
                 zis.closeEntry();
             }
         }
-        logInfo("[AGPS] Extracted ZIP entries: " + entries.keySet());
+        logInfo("[AGPS] Extracted ZIP entries: " + entries.keySet() + " (hasManifest=" + (manifestBytes != null) + ")");
 
+        // 1. Official Zepp MANIFEST.MF JSON parser (matches Lr5v.r() in Zepp APK)
+        java.util.LinkedHashMap<Byte, byte[]> elpoItems = new java.util.LinkedHashMap<>();
         java.util.LinkedHashMap<Byte, byte[]> epoItems = new java.util.LinkedHashMap<>();
-        if (entries.containsKey("EPO_GR_3.DAT")) epoItems.put((byte) 0x8C, entries.get("EPO_GR_3.DAT"));
-        if (entries.containsKey("EPO_GAL_7.DAT")) epoItems.put((byte) 0x8D, entries.get("EPO_GAL_7.DAT"));
-        if (entries.containsKey("EPO_BDS_3.DAT")) epoItems.put((byte) 0x8E, entries.get("EPO_BDS_3.DAT"));
-
-        if (mode == 2 && !epoItems.isEmpty()) {
-            logInfo("[AGPS] Packing EPO DAT files (" + epoItems.size() + " files) with tags 0x8C/0x8D/0x8E into UIHH");
-            return buildUihhContainerBytes(cl, epoItems);
+        if (manifestBytes != null && manifestBytes.length > 10) {
+            try {
+                String mfStr = new String(manifestBytes, StandardCharsets.UTF_8).trim();
+                if (mfStr.startsWith("{")) {
+                    org.json.JSONObject mf = new org.json.JSONObject(mfStr);
+                    org.json.JSONArray metaData = mf.optJSONArray("metaData");
+                    if (metaData != null) {
+                        for (int i = 0; i < metaData.length(); i++) {
+                            org.json.JSONObject item = metaData.optJSONObject(i);
+                            if (item == null) continue;
+                            String metaFile = item.optString("metaFile", "").trim();
+                            int tagVal = item.optInt("value", -1);
+                            String typeStr = item.optString("type", "");
+                            if (metaFile.isEmpty() || tagVal <= 0 || tagVal > 0xFF) continue;
+                            byte[] payload = entries.get(metaFile);
+                            if (payload == null) {
+                                for (java.util.Map.Entry<String, byte[]> e : entries.entrySet()) {
+                                    if (e.getKey().equalsIgnoreCase(metaFile)) {
+                                        payload = e.getValue();
+                                        break;
+                                    }
+                                }
+                            }
+                            if (payload == null || payload.length == 0) continue;
+                            if (!isTagAllowedByWatchMask(tagVal)) {
+                                logInfo("[AGPS] Skipping unsupported manifest entry " + typeStr + " (0x"
+                                        + Integer.toHexString(tagVal) + ", " + metaFile + ") per watch mask");
+                                continue;
+                            }
+                            if (tagVal >= 0x95 && tagVal <= 0x99) {
+                                elpoItems.put((byte) tagVal, payload);
+                                logInfo("[AGPS-ELPO] Manifest matched " + typeStr + " -> tag=0x"
+                                        + Integer.toHexString(tagVal) + ", file=" + metaFile + " (" + payload.length + " bytes)");
+                            } else if (tagVal >= 0x8C && tagVal <= 0x8F) {
+                                epoItems.put((byte) tagVal, payload);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                logInfo("[AGPS] MANIFEST.MF parse fallback (" + t.getMessage() + ")");
+            }
         }
 
-        // Check for LTO (.brm) files
-        byte[] brmBytes = null;
-        String chosenBrm = null;
-        if (mode == 4 && entries.containsKey("lto2dv5.brm")) {
-            brmBytes = entries.get("lto2dv5.brm");
-            chosenBrm = "lto2dv5.brm";
-        } else if (entries.containsKey("lto7dv5.brm")) {
-            brmBytes = entries.get("lto7dv5.brm");
-            chosenBrm = "lto7dv5.brm";
-        } else if (entries.containsKey("lto2dv5.brm")) {
-            brmBytes = entries.get("lto2dv5.brm");
-            chosenBrm = "lto2dv5.brm";
-        } else {
+        // 2. Filename fallback for ELPO if MANIFEST.MF was missing or non-JSON
+        if (elpoItems.isEmpty()) {
             for (java.util.Map.Entry<String, byte[]> e : entries.entrySet()) {
-                if (e.getKey().toLowerCase(Locale.US).endsWith(".brm")) {
-                    brmBytes = e.getValue();
-                    chosenBrm = e.getKey();
-                    break;
+                String up = e.getKey().toUpperCase(Locale.US);
+                if (!up.contains("ELPO")) continue;
+                int tagVal = -1;
+                if (up.contains("GPS") || up.contains("_G_") || up.contains("_G.")) tagVal = 0x95;
+                else if (up.contains("GLO") || up.contains("_R_")) tagVal = 0x96;
+                else if (up.contains("GAL")) tagVal = 0x97;
+                else if (up.contains("BDS") || up.contains("BEIDOU")) tagVal = 0x98;
+                else if (up.contains("QZS")) tagVal = 0x99;
+                if (tagVal > 0 && isTagAllowedByWatchMask(tagVal) && e.getValue() != null && e.getValue().length > 0) {
+                    elpoItems.put((byte) tagVal, e.getValue());
+                    logInfo("[AGPS-ELPO] Filename matched tag=0x" + Integer.toHexString(tagVal)
+                            + ", file=" + e.getKey() + " (" + e.getValue().length + " bytes)");
                 }
             }
         }
 
-        if (mode != 2 && brmBytes != null && brmBytes.length > 0) {
-            logInfo("[AGPS] Packing LTO BRM '" + chosenBrm + "' (" + brmBytes.length + " bytes) with tag 0x8B into UIHH");
-            java.util.LinkedHashMap<Byte, byte[]> items = new java.util.LinkedHashMap<>();
-            items.put((byte) 0x8B, brmBytes);
-            return buildUihhContainerBytes(cl, items);
+        // 3. Filename fallback for EPO
+        if (epoItems.isEmpty()) {
+            if (entries.containsKey("EPO_GR_3.DAT") && isTagAllowedByWatchMask(0x8C)) epoItems.put((byte) 0x8C, entries.get("EPO_GR_3.DAT"));
+            if (entries.containsKey("EPO_GAL_7.DAT") && isTagAllowedByWatchMask(0x8D)) epoItems.put((byte) 0x8D, entries.get("EPO_GAL_7.DAT"));
+            if (entries.containsKey("EPO_BDS_3.DAT") && isTagAllowedByWatchMask(0x8E)) epoItems.put((byte) 0x8E, entries.get("EPO_BDS_3.DAT"));
+        }
+
+        if (mode == AGPS_MODE_ELPO && !elpoItems.isEmpty()) {
+            sLastPackedAgpsExpireMs = computeAgpsDatExpireMs(elpoItems.values());
+            logInfo("[AGPS-ELPO] Packing " + elpoItems.size() + " ELPO constellation files (tags 0x95~0x98) into UIHH"
+                    + (sLastPackedAgpsExpireMs > 0L ? (" (orbit valid until " + formatTimestampDisplay(sLastPackedAgpsExpireMs) + ")") : ""));
+            return buildUihhContainerBytes(cl, elpoItems);
         }
 
         if (!epoItems.isEmpty()) {
-            logInfo("[AGPS] Packing EPO DAT files (" + epoItems.size() + " files) with tags 0x8C/0x8D/0x8E into UIHH");
+            sLastPackedAgpsExpireMs = computeAgpsDatExpireMs(epoItems.values());
+            logInfo("[AGPS-EPO] Packing EPO DAT files (" + epoItems.size() + " files) with tags 0x8C/0x8D/0x8E into UIHH"
+                    + (sLastPackedAgpsExpireMs > 0L ? (" (orbit valid until " + formatTimestampDisplay(sLastPackedAgpsExpireMs) + ")") : ""));
             return buildUihhContainerBytes(cl, epoItems);
         }
 
+        if (!elpoItems.isEmpty()) {
+            sLastPackedAgpsExpireMs = computeAgpsDatExpireMs(elpoItems.values());
+            logInfo("[AGPS-ELPO] Packing " + elpoItems.size() + " ELPO constellation files into UIHH");
+            return buildUihhContainerBytes(cl, elpoItems);
+        }
+
         return null;
+    }
+
+    /**
+     * Parses the actual GNSS ephemeris validity end timestamp from Airoha/MTK EPO/ELPO .DAT
+     * 72-byte satellite records (first 24 bits LE = hours since GPS epoch 1980-01-06 00:00:00 UTC,
+     * each ephemeris slot covers 6 hours).
+     */
+    private static long computeAgpsDatExpireMs(java.util.Collection<byte[]> datFiles) {
+        if (datFiles == null || datFiles.isEmpty()) return 0L;
+        final long GPS_EPOCH_MS = 315964800000L; // 1980-01-06T00:00:00Z
+        long now = System.currentTimeMillis();
+        long minValidEndMs = Long.MAX_VALUE;
+        for (byte[] data : datFiles) {
+            if (data == null || data.length < 72) continue;
+            int off = data.length - 72;
+            int gpsHours = (data[off] & 0xFF)
+                    | ((data[off + 1] & 0xFF) << 8)
+                    | ((data[off + 2] & 0xFF) << 16);
+            if (gpsHours > 350000 && gpsHours < 700000) { // ~2020..2059 sanity range
+                long endMs = GPS_EPOCH_MS + (gpsHours + 6L) * 3600L * 1000L;
+                if (endMs > now && endMs < minValidEndMs) {
+                    minValidEndMs = endMs;
+                }
+            }
+        }
+        return (minValidEndMs != Long.MAX_VALUE) ? minValidEndMs : 0L;
     }
 
     /**
@@ -3599,6 +3825,32 @@ public class NotifyWeatherHook {
         }
     }
 
+    private static byte[] httpGetZeppApiBytes(String urlStr, String appToken, String appName) throws Exception {
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(urlStr).openConnection();
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(20000);
+        conn.setInstanceFollowRedirects(true);
+        conn.setRequestProperty("apptoken", appToken);
+        conn.setRequestProperty("appname", appName);
+        conn.setRequestProperty("appplatform", "android_phone");
+        conn.setRequestProperty("User-Agent", "Zepp/9.14.0");
+        int code = conn.getResponseCode();
+        if (code != 200) {
+            throw new java.io.IOException("HTTP " + code + " for " + urlStr);
+        }
+        try (java.io.InputStream is = conn.getInputStream();
+             java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                baos.write(buf, 0, n);
+            }
+            return baos.toByteArray();
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     private static byte[] readAllBytes(java.io.File file) throws java.io.IOException {
         try (java.io.FileInputStream fis = new java.io.FileInputStream(file);
              java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream((int) file.length())) {
@@ -3622,11 +3874,13 @@ public class NotifyWeatherHook {
         if (ctx == null) ctx = sAppContext;
         if (ctx == null) return;
         try {
-            String modeLabel = (mode == 2) ? "Zepp OS 6 EPO (0x8C/8D/8E)"
-                    : (mode == 4 ? "2天快速 LTO (lto2dv5.brm)" : "7天完整 LTO (lto7dv5.brm)");
+            int normalized = normalizeAgpsMode(mode);
+            String modeLabel = (normalized == AGPS_MODE_ELPO)
+                    ? "Zepp 官方 ELPO (0x95~0x98)"
+                    : "Zepp OS 6 EPO (0x8C~0x8E)";
             notifyAgpsProgress(ctx, cl, 5, "🌐 正在下載最新 " + modeLabel + " 星曆檔案...", false, true);
 
-            java.io.File uihFile = downloadAndPackAgpsUihFile(ctx, cl, mode);
+            java.io.File uihFile = downloadAndPackAgpsUihFile(ctx, cl, normalized);
             int kb = (int) (uihFile.length() / 1024L);
 
             // Pre-flight check: verify watch BLE connection & Endpoint 0x42 readiness, and boost BLE priority BEFORE sending [0x03, len]
@@ -3657,16 +3911,16 @@ public class NotifyWeatherHook {
                 return;
             }
             boostBlePriorityHigh(bleMgr);
-            logInfo("[OneClickAGPS] Pre-flight OK: bleReady=" + bleReady + ", ep42Ready=" + ep42Ready + ", uihKB=" + kb);
+            logInfo("[OneClickAGPS] Pre-flight OK: bleReady=" + bleReady + ", ep42Ready=" + ep42Ready + ", uihKB=" + kb + ", format=" + sLastPackedAgpsLabel);
 
-            notifyAgpsProgress(ctx, cl, 12, "📦 星曆封裝完成 (" + kb + " KB)，正在啟動手錶藍牙傳輸...", false, true);
+            notifyAgpsProgress(ctx, cl, 12, "📦 " + sLastPackedAgpsLabel + " 封裝完成 (" + kb + " KB)，正在啟動手錶藍牙傳輸...", false, true);
 
             Class<?> genericFpClass = findClassSafe(cl, "com.mc.miband1.GenericFileProvider");
             final android.net.Uri fileUri = (genericFpClass != null && hasMethod(genericFpClass, "c", Context.class, java.io.File.class))
                     ? (android.net.Uri) HookBridge.callStaticMethod(genericFpClass, "c", ctx.getApplicationContext(), uihFile)
                     : android.net.Uri.fromFile(uihFile);
 
-            final int agpsTypeExtra = (mode == 2) ? 2 : 3;
+            final int agpsTypeExtra = AGPS_MODE_EPO; // Notify's Zepp OS 6 UIHH transfer pipeline uses type=2
             final long handshakeSeq = ++sAgpsHandshakeSeq;
             final long dispatchMark = System.currentTimeMillis();
             sLastAgpsInstallStatus = -1;
@@ -4043,8 +4297,9 @@ public class NotifyWeatherHook {
 
             loadModuleConfigFromPrefs(activity, cl);
 
-            String modeStr = (sAgpsFormatMode == 2) ? "EPO (0x8C/0x8D/0x8E - Balance 2 支援)"
-                    : (sAgpsFormatMode == 4 ? "2 天快速 LTO (0x8B)" : "7 天完整 LTO (0x8B)");
+            String modeStr = (sAgpsFormatMode == AGPS_MODE_ELPO)
+                    ? "ELPO 優先 (0x95~0x98，失敗自動回退 EPO)"
+                    : "EPO (0x8C/0x8D/0x8E - 免 Token)";
 
             StringBuilder sb = new StringBuilder();
             sb.append("上次成功更新：").append(formatTimestampDisplay(sAgpsLastUpdateMs)).append("\n");
@@ -4059,7 +4314,8 @@ public class NotifyWeatherHook {
 
     private static void startOneClickAgpsWithProgressDialog(
             final android.app.Activity activity, final ClassLoader cl, final int mode) {
-        sAgpsFormatMode = mode;
+        int normalized = normalizeAgpsMode(mode);
+        sAgpsFormatMode = normalized;
         saveModuleConfigToNotifyPrefs(cl);
         updateAgpsRowSubtitle(activity, cl);
 
@@ -4069,7 +4325,9 @@ public class NotifyWeatherHook {
             }
             android.app.ProgressDialog pd = new android.app.ProgressDialog(activity);
             pd.setTitle("正在更新 Balance 2 AGPS 星曆");
-            pd.setMessage("正在下載並打包 Zepp OS 6 UIHH 星曆檔案...");
+            pd.setMessage(normalized == AGPS_MODE_ELPO
+                    ? "正在下載 Zepp 官方 ELPO 星曆並打包 UIHH..."
+                    : "正在下載 FreeMyBand EPO 星曆並打包 UIHH...");
             pd.setIndeterminate(false);
             pd.setCancelable(true);
             pd.show();
@@ -4079,34 +4337,31 @@ public class NotifyWeatherHook {
 
         Intent intent = new Intent(MainActivity.ACTION_ONE_CLICK_AGPS);
         intent.setPackage(TARGET_PACKAGE);
-        intent.putExtra(MainActivity.KEY_AGPS_FORMAT, mode);
+        intent.putExtra(MainActivity.KEY_AGPS_FORMAT, normalized);
         activity.sendBroadcast(intent);
     }
 
     private static void showAgpsUpdateDialog(final android.app.Activity activity, final ClassLoader cl) {
         loadModuleConfigFromPrefs(activity, cl);
 
-        String modeLabel = (sAgpsFormatMode == 2) ? "EPO 封裝 (EPO_GR_3/GAL_7/BDS_3.DAT, ~171 KB)"
-                : (sAgpsFormatMode == 4 ? "2 天快速 LTO (lto2dv5.brm, 0x8B)" : "7 天完整 LTO (lto7dv5.brm, 0x8B)");
+        String modeLabel = (sAgpsFormatMode == AGPS_MODE_ELPO)
+                ? "Zepp 官方 ELPO (0x95~0x98: GPS/GLO/GAL/BDS，失敗自動回退 EPO)"
+                : "FreeMyBand EPO (0x8C~0x8E: EPO_GR_3/GAL_7/BDS_3.DAT)";
 
         final String[] items = new String[]{
-                "1. 🚀 立即一鍵更新 AGPS (EPO 星曆 - Balance 2 相容推薦)",
-                "2. ⚡ 嘗試一鍵更新 LTO 7 天格式 (lto7dv5.brm)",
+                "1. 🚀 一鍵更新 AGPS (Zepp 官方 ELPO 優先，推薦)",
+                "2. 🛰️ 一鍵更新 AGPS (FreeMyBand EPO，免 Token)",
                 "3. 📦 使用原版選單頁面更新 (開啟 Notify 韌體/AGPS 更新頁)",
-                "4. 🎛️ 開啟 Balance 2 模組設定中心 (管理 天氣/AGPS/藍牙解鎖 三大開關)"
+                "4. 🎛️ 開啟 Balance 2 模組設定中心 (管理各項開關與 Zepp Token)"
         };
-
-        String title = "更新 AGPS 衛星定位星曆\n"
-                + "上次更新：" + formatTimestampDisplay(sAgpsLastUpdateMs) + "\n"
-                + "過期時間：" + formatExpireDisplay(sAgpsExpireMs);
 
         android.app.AlertDialog.Builder builder = new android.app.AlertDialog.Builder(activity);
         builder.setTitle("更新 AGPS 星曆 (Zepp OS 6)");
         builder.setItems(items, (dialog, which) -> {
             if (which == 0) {
-                startOneClickAgpsWithProgressDialog(activity, cl, 2);
+                startOneClickAgpsWithProgressDialog(activity, cl, AGPS_MODE_ELPO);
             } else if (which == 1) {
-                startOneClickAgpsWithProgressDialog(activity, cl, 3);
+                startOneClickAgpsWithProgressDialog(activity, cl, AGPS_MODE_EPO);
             } else if (which == 2) {
                 try {
                     Class<?> updateFwClass = findClassSafe(cl, "com.mc.miband1.ui.updateFirmware.UpdateFirmwareActivity");
@@ -4134,11 +4389,12 @@ public class NotifyWeatherHook {
                     .setMessage("【目前 AGPS 記錄】\n"
                             + "• 上次成功更新：" + formatTimestampDisplay(sAgpsLastUpdateMs) + "\n"
                             + "• AGPS 過期時間：" + formatExpireDisplay(sAgpsExpireMs) + "\n"
-                            + "• 預設封裝格式：" + modeLabel + "\n\n"
+                            + "• 預設封裝格式：" + modeLabel + "\n"
+                            + "• Zepp Token 狀態：" + (hasZeppAppToken() ? "已設定 (支援官方 ELPO)" : "未設定 (將自動改用 EPO)") + "\n\n"
                             + "【修正內容說明】\n"
-                            + "1. 繞過原版 BLEManager.C1 的每包 600ms 強制延遲 (改用 mode=2 + WRITE_TYPE_NO_RESPONSE + HIGH 連線優先級)，將數分鐘縮短至數秒內。\n"
-                            + "2. 依據 Balance 2 Endpoint 0x0A 硬體支援位元遮罩 (0x000F1C00: 支援 EPO 0x8C/8D/8E 與 ELPO，不支援 LTO 0x8B)，打包 EPO_GR_3/GAL_7/BDS_3 為 UIHH 容器並由 Notify 傳輸。")
-                    .setPositiveButton("立即更新 (EPO)", (d2, w2) -> startOneClickAgpsWithProgressDialog(activity, cl, 2))
+                            + "1. 繞過原版 BLEManager 的每包 600ms 強制延遲 (改用 WRITE_TYPE_NO_RESPONSE + HIGH 連線優先級)，數秒內傳完。\n"
+                            + "2. 依據 Balance 2 Endpoint 0x0A 硬體遮罩 (0x000F1C00)：第一優先支援 Airoha ELPO (0x95~0x98)，次優先支援 EPO (0x8C~0x8E)，硬體不支援舊版 LTO (0x8B)。")
+                    .setPositiveButton("立即更新 (ELPO/EPO)", (d2, w2) -> startOneClickAgpsWithProgressDialog(activity, cl, AGPS_MODE_ELPO))
                     .setNegativeButton("返回", null)
                     .show();
         });
