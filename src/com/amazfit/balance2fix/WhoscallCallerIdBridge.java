@@ -850,11 +850,15 @@ public final class WhoscallCallerIdBridge {
     }
 
     public static void initForNotify(final ClassLoader cl) {
+        initForNotify(cl, null);
+    }
+
+    public static void initForNotify(final ClassLoader cl, final String resolvedHelperClass) {
         if (cl == null || !sNotifyHooked.compareAndSet(false, true)) return;
         try {
-            Method lookupMethod = findNotifyCallerLookupMethod(cl);
+            Method lookupMethod = findNotifyCallerLookupMethod(cl, resolvedHelperClass);
             if (lookupMethod == null) {
-                HookBridge.logInfo(TAG, "[WhoscallBridge] Notify caller lookup method (yf0.f) not found");
+                HookBridge.logInfo(TAG, "[WhoscallBridge] Notify caller lookup method not found (hint=" + resolvedHelperClass + ")");
                 sNotifyHooked.set(false);
                 return;
             }
@@ -902,9 +906,15 @@ public final class WhoscallCallerIdBridge {
         }
     }
 
-    private static Method findNotifyCallerLookupMethod(ClassLoader cl) {
-        // Primary verified class in Notify 24.0.3 & 24.1.1 is "yf0"
-        String[] candidates = new String[]{"yf0", "zf0", "xf0", "wf0", "vf0", "ag0", "bg0"};
+    private static Method findNotifyCallerLookupMethod(ClassLoader cl, String resolvedHelperClass) {
+        // Prioritize NotifyAutoResolver's voipNotifyHelperClass (po0 in v24.1.2, zf0/yf0 in v24.1.1/v24.0.3)
+        List<String> candidates = new ArrayList<>();
+        if (resolvedHelperClass != null && !resolvedHelperClass.trim().isEmpty()) {
+            candidates.add(resolvedHelperClass.trim());
+        }
+        for (String fallback : new String[]{"po0", "yf0", "zf0", "xf0", "wf0", "vf0", "ag0", "bg0"}) {
+            if (!candidates.contains(fallback)) candidates.add(fallback);
+        }
         for (String name : candidates) {
             Class<?> cls = HookBridge.findClassIfExists(name, cl);
             if (cls == null) continue;

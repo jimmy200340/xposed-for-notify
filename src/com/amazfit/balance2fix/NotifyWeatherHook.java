@@ -222,6 +222,49 @@ public class NotifyWeatherHook {
         }
     }
 
+    private static Method findUserPrefsWeatherGetter(Class<?> userPrefsClass, Class<?> weatherDataClass) {
+        if (userPrefsClass == null || weatherDataClass == null) return null;
+        for (String name : new String[]{"L7", "D7", "w7"}) {
+            try {
+                Method m = userPrefsClass.getDeclaredMethod(name);
+                if (m.getReturnType() == weatherDataClass) {
+                    m.setAccessible(true);
+                    return m;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Method m : userPrefsClass.getDeclaredMethods()) {
+            if (m.getParameterTypes().length == 0 && m.getReturnType() == weatherDataClass) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static Method findUserPrefsWeatherSetter(Class<?> userPrefsClass, Class<?> weatherDataClass) {
+        if (userPrefsClass == null || weatherDataClass == null) return null;
+        for (String name : new String[]{"wv", "Vu", "Du"}) {
+            try {
+                Method m = userPrefsClass.getDeclaredMethod(name, weatherDataClass);
+                if (m.getReturnType() == void.class) {
+                    m.setAccessible(true);
+                    return m;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Method m : userPrefsClass.getDeclaredMethods()) {
+            Class<?>[] pts = m.getParameterTypes();
+            if (pts.length == 1 && pts[0] == weatherDataClass && m.getReturnType() == void.class) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
+    }
+
     private static Class<?> resolveWeatherDataClass(ClassLoader cl) {
         NotifyAutoResolver.ResolvedTargets t = sAutoTargets;
         if (t != null && t.weatherDataClass != null && !t.weatherDataClass.isEmpty()) {
@@ -230,27 +273,36 @@ public class NotifyWeatherHook {
         }
         Class<?> userPrefsClass = findClassSafe(cl, "com.mc.miband1.model.UserPreferences");
         if (userPrefsClass != null) {
-            for (String mName : new String[]{"D7", "w7"}) {
+            for (String mName : new String[]{"L7", "D7", "w7"}) {
                 try {
                     Method m = userPrefsClass.getDeclaredMethod(mName);
                     Class<?> ret = m.getReturnType();
-                    if (!ret.isPrimitive() && ret != String.class) {
+                    if (!ret.isPrimitive() && ret != String.class && !ret.getName().startsWith("java.")) {
                         return ret;
                     }
                 } catch (Throwable ignored) {
                 }
             }
         }
-        return findClassSafe(cl, "oe8", "re8");
+        return findClassSafe(cl, "om9", "oe8", "re8");
     }
 
     private static Object callUserPrefsWeatherData(Object prefs, ClassLoader cl) {
         if (prefs == null) return null;
         Class<?> c = prefs.getClass();
-        for (String mName : new String[]{"D7", "w7"}) {
+        Class<?> wdClass = resolveWeatherDataClass(cl);
+        Method dynamicGetter = findUserPrefsWeatherGetter(c, wdClass);
+        if (dynamicGetter != null) {
+            try {
+                return dynamicGetter.invoke(prefs);
+            } catch (Throwable ignored) {
+            }
+        }
+        for (String mName : new String[]{"L7", "D7", "w7"}) {
             try {
                 Method m = c.getDeclaredMethod(mName);
-                if (!m.getReturnType().isPrimitive() && m.getReturnType() != String.class) {
+                Class<?> ret = m.getReturnType();
+                if (!ret.isPrimitive() && ret != String.class && !ret.getName().startsWith("java.")) {
                     m.setAccessible(true);
                     return m.invoke(prefs);
                 }
@@ -263,9 +315,15 @@ public class NotifyWeatherHook {
     private static String callUserPrefsCity(Object prefs) {
         if (prefs == null) return null;
         Class<?> c = prefs.getClass();
-        // v24.1.1: H7() returns weather city; v24.0.3: A7()
-        boolean isV2411 = hasMethodWithReturn(c, "G7", double.class) && hasMethodWithReturn(c, "I7", double.class);
-        String[] candidates = isV2411 ? new String[]{"H7", "A7"} : new String[]{"A7", "H7"};
+        // v24.1.2: P7() (with O7/Q7 double lat/lon); v24.1.1: H7() (with G7/I7); v24.0.3: A7()
+        String[] candidates;
+        if (hasMethodWithReturn(c, "O7", double.class) && hasMethodWithReturn(c, "Q7", double.class)) {
+            candidates = new String[]{"P7", "H7", "A7"};
+        } else if (hasMethodWithReturn(c, "G7", double.class) && hasMethodWithReturn(c, "I7", double.class)) {
+            candidates = new String[]{"H7", "P7", "A7"};
+        } else {
+            candidates = new String[]{"A7", "P7", "H7"};
+        }
         for (String mName : candidates) {
             if (hasMethodWithReturn(c, mName, String.class)) {
                 try {
@@ -280,8 +338,8 @@ public class NotifyWeatherHook {
     private static double[] callUserPrefsLatLon(Object prefs) {
         if (prefs == null) return null;
         Class<?> c = prefs.getClass();
-        // v24.1.1: G7() / I7(); v24.0.3: o6() / p6()
-        String[][] pairs = new String[][]{{"G7", "I7"}, {"o6", "p6"}};
+        // v24.1.2: O7()/Q7(); v24.1.1: G7()/I7(); v24.0.3: o6()/p6()
+        String[][] pairs = new String[][]{{"O7", "Q7"}, {"G7", "I7"}, {"o6", "p6"}};
         for (String[] pair : pairs) {
             if (hasMethodWithReturn(c, pair[0], double.class) && hasMethodWithReturn(c, pair[1], double.class)) {
                 try {
@@ -333,7 +391,7 @@ public class NotifyWeatherHook {
         hookHomeAssistantEndpointA0(cl);
         hookZeppDfuV5AppInstaller(cl);
         ZeppAppMetadataManager.hookZeppOsAppsStoreActivity(cl);
-        WhoscallCallerIdBridge.initForNotify(cl);
+        WhoscallCallerIdBridge.initForNotify(cl, sAutoTargets != null ? sAutoTargets.voipNotifyHelperClass : null);
 
         logInfo("All hooks installed for " + packageName);
     }
@@ -721,17 +779,37 @@ public class NotifyWeatherHook {
                                 Class<?> syncClass = resolveTargetClass(cl, sAutoTargets != null ? sAutoTargets.weatherSyncClass : null, "if8", "lf8");
                                 if (syncClass != null) {
                                     String autoTrig = sAutoTargets != null ? sAutoTargets.weatherTriggerMethod : null;
-                                    String triggerMethod = (autoTrig != null && hasMethod(syncClass, autoTrig, Context.class, boolean.class)) ? autoTrig
-                                            : (hasMethod(syncClass, "l", Context.class, boolean.class) ? "l"
-                                            : (hasMethod(syncClass, "k", Context.class, boolean.class) ? "k" : null));
+                                    String triggerMethod = null;
+                                    boolean triggerTakesBool = true;
+                                    if (autoTrig != null && hasMethod(syncClass, autoTrig, Context.class, boolean.class)) {
+                                        triggerMethod = autoTrig;
+                                    } else if (autoTrig != null && hasMethod(syncClass, autoTrig, Context.class)) {
+                                        triggerMethod = autoTrig;
+                                        triggerTakesBool = false;
+                                    } else if (hasMethod(syncClass, "l", Context.class, boolean.class)) {
+                                        triggerMethod = "l";
+                                    } else if (hasMethod(syncClass, "l", Context.class)) {
+                                        triggerMethod = "l";
+                                        triggerTakesBool = false;
+                                    } else if (hasMethod(syncClass, "k", Context.class, boolean.class)) {
+                                        triggerMethod = "k";
+                                    } else if (hasMethod(syncClass, "k", Context.class)) {
+                                        triggerMethod = "k";
+                                        triggerTakesBool = false;
+                                    }
                                     if (triggerMethod != null) {
                                         for (Field f : syncClass.getDeclaredFields()) {
                                             if (f.getType() == syncClass) {
                                                 f.setAccessible(true);
                                                 Object singleton = f.get(null);
                                                 if (singleton != null) {
-                                                    logInfo("Triggering WeatherSync singleton (" + syncClass.getName() + ")." + triggerMethod + "(ctx, true)...");
-                                                    HookBridge.callMethod(singleton, triggerMethod, ctx, true);
+                                                    if (triggerTakesBool) {
+                                                        logInfo("Triggering WeatherSync singleton (" + syncClass.getName() + ")." + triggerMethod + "(ctx, true)...");
+                                                        HookBridge.callMethod(singleton, triggerMethod, ctx, true);
+                                                    } else {
+                                                        logInfo("Triggering WeatherSync singleton (" + syncClass.getName() + ")." + triggerMethod + "(ctx)...");
+                                                        HookBridge.callMethod(singleton, triggerMethod, ctx);
+                                                    }
                                                     break;
                                                 }
                                             }
@@ -863,14 +941,14 @@ public class NotifyWeatherHook {
                 logInfo("Hooked GenericWeatherReceiver (" + receiverClass.getName() + ").onReceive & .h");
             }
 
-            // Hook UserPreferences.Vu/Du(Loe8/Lre8) and D7/w7() to dynamically extract new weather location & preserve hourly forecasts (field A)
+            // Hook UserPreferences weather setter & getter dynamically (v24.1.2: wv/L7, v24.1.1: Vu/D7, v24.0.3: Du/w7)
             Class<?> userPrefsClass = findClassSafe(cl, "com.mc.miband1.model.UserPreferences");
             Class<?> weatherDataClass = resolveWeatherDataClass(cl);
             if (userPrefsClass != null && weatherDataClass != null) {
-                String setWeatherMethod = hasMethod(userPrefsClass, "Vu", weatherDataClass) ? "Vu"
-                        : (hasMethod(userPrefsClass, "Du", weatherDataClass) ? "Du" : null);
-                String getWeatherMethod = hasMethodWithReturn(userPrefsClass, "D7", weatherDataClass) ? "D7"
-                        : (hasMethodWithReturn(userPrefsClass, "w7", weatherDataClass) ? "w7" : null);
+                Method setM = findUserPrefsWeatherSetter(userPrefsClass, weatherDataClass);
+                Method getM = findUserPrefsWeatherGetter(userPrefsClass, weatherDataClass);
+                String setWeatherMethod = setM != null ? setM.getName() : null;
+                String getWeatherMethod = getM != null ? getM.getName() : null;
 
                 if (setWeatherMethod != null) {
                     HookBridge.findAndHookMethod(userPrefsClass, setWeatherMethod, weatherDataClass, new HookBridge.MethodHook() {
@@ -879,9 +957,11 @@ public class NotifyWeatherHook {
                             Object weatherData = param.args[0];
                             if (weatherData == null) return;
                             try {
+                                String lonField = resolveWeatherLonField(weatherData.getClass());
+                                String hourlyField = resolveWeatherHourlyField(weatherData.getClass());
                                 String inCity = (String) HookBridge.getObjectField(weatherData, "i");
                                 double inLat = HookBridge.getDoubleField(weatherData, "q");
-                                double inLon = HookBridge.getDoubleField(weatherData, "w");
+                                double inLon = HookBridge.getDoubleField(weatherData, lonField);
                                 if (inCity != null && !inCity.trim().isEmpty()
                                         && !"Hengke Village".equalsIgnoreCase(inCity.trim())) {
                                     sRealCityName = inCity.trim();
@@ -899,16 +979,17 @@ public class NotifyWeatherHook {
                                     }
                                     if (sRealLatitude != null && sRealLongitude != null) {
                                         HookBridge.setDoubleField(weatherData, "q", sRealLatitude);
-                                        HookBridge.setDoubleField(weatherData, "w", sRealLongitude);
+                                        HookBridge.setDoubleField(weatherData, lonField, sRealLongitude);
                                     }
                                 }
-                                ArrayList<?> hourlyList = (ArrayList<?>) HookBridge.getObjectField(weatherData, "A");
+                                ArrayList<?> hourlyList = hourlyField != null
+                                        ? (ArrayList<?>) HookBridge.getObjectField(weatherData, hourlyField) : null;
                                 if (hourlyList != null && !hourlyList.isEmpty()) {
                                     sCachedHourlyForecastList = new ArrayList<>(hourlyList);
                                     logInfo("[UserPreferences." + setWeatherMethod + "] Cached " + sCachedHourlyForecastList.size() + " hourly forecast entries");
-                                } else if (sCachedHourlyForecastList != null && !sCachedHourlyForecastList.isEmpty()) {
-                                    HookBridge.setObjectField(weatherData, "A", new ArrayList<>(sCachedHourlyForecastList));
-                                    logInfo("[UserPreferences." + setWeatherMethod + "] Restored " + sCachedHourlyForecastList.size() + " hourly forecast entries into empty A");
+                                } else if (hourlyField != null && sCachedHourlyForecastList != null && !sCachedHourlyForecastList.isEmpty()) {
+                                    HookBridge.setObjectField(weatherData, hourlyField, new ArrayList<>(sCachedHourlyForecastList));
+                                    logInfo("[UserPreferences." + setWeatherMethod + "] Restored " + sCachedHourlyForecastList.size() + " hourly forecast entries into empty " + hourlyField);
                                 }
                                 sanitizeWeatherDataFeelsLike(weatherData);
                             } catch (Throwable t) {
@@ -925,9 +1006,11 @@ public class NotifyWeatherHook {
                             Object weatherData = param.getResult();
                             if (weatherData == null) return;
                             try {
+                                String lonField = resolveWeatherLonField(weatherData.getClass());
+                                String hourlyField = resolveWeatherHourlyField(weatherData.getClass());
                                 String inCity = (String) HookBridge.getObjectField(weatherData, "i");
                                 double inLat = HookBridge.getDoubleField(weatherData, "q");
-                                double inLon = HookBridge.getDoubleField(weatherData, "w");
+                                double inLon = HookBridge.getDoubleField(weatherData, lonField);
                                 if (inCity != null && !inCity.trim().isEmpty()
                                         && !"Hengke Village".equalsIgnoreCase(inCity.trim())) {
                                     sRealCityName = inCity.trim();
@@ -942,12 +1025,14 @@ public class NotifyWeatherHook {
                                     }
                                     if (sRealLatitude != null && sRealLongitude != null) {
                                         HookBridge.setDoubleField(weatherData, "q", sRealLatitude);
-                                        HookBridge.setDoubleField(weatherData, "w", sRealLongitude);
+                                        HookBridge.setDoubleField(weatherData, lonField, sRealLongitude);
                                     }
                                 }
-                                ArrayList<?> hourlyList = (ArrayList<?>) HookBridge.getObjectField(weatherData, "A");
-                                if ((hourlyList == null || hourlyList.isEmpty()) && sCachedHourlyForecastList != null && !sCachedHourlyForecastList.isEmpty()) {
-                                    HookBridge.setObjectField(weatherData, "A", new ArrayList<>(sCachedHourlyForecastList));
+                                ArrayList<?> hourlyList = hourlyField != null
+                                        ? (ArrayList<?>) HookBridge.getObjectField(weatherData, hourlyField) : null;
+                                if ((hourlyList == null || hourlyList.isEmpty()) && hourlyField != null
+                                        && sCachedHourlyForecastList != null && !sCachedHourlyForecastList.isEmpty()) {
+                                    HookBridge.setObjectField(weatherData, hourlyField, new ArrayList<>(sCachedHourlyForecastList));
                                 }
                                 sanitizeWeatherDataFeelsLike(weatherData);
                             } catch (Throwable ignored) {
@@ -958,21 +1043,36 @@ public class NotifyWeatherHook {
                 logInfo("Hooked UserPreferences." + setWeatherMethod + " & " + getWeatherMethod + " for weatherDataClass=" + weatherDataClass.getName());
             }
 
-            // Hook WeatherSync singleton (auto-resolved or Lif8/Llf8 fallback)
+            // Hook WeatherSync singleton (auto-resolved: Ljn9 in v24.1.2, Lif8 in v24.1.1, Llf8 in older)
             String autoSyncCls = sAutoTargets != null ? sAutoTargets.weatherSyncClass : null;
-            for (String syncClassName : new String[]{autoSyncCls, "if8", "lf8"}) {
+            for (String syncClassName : new String[]{autoSyncCls, "jn9", "if8", "lf8"}) {
                 if (syncClassName == null || syncClassName.isEmpty()) continue;
                 Class<?> syncCand = findClassSafe(cl, syncClassName);
+                if (syncCand == null) continue;
+                String autoNeed = sAutoTargets != null ? sAutoTargets.weatherNeedSyncMethod : null;
+                String needSyncMethod = (userPrefsClass != null && autoNeed != null && hasMethodWithReturn(syncCand, autoNeed, boolean.class, userPrefsClass)) ? autoNeed
+                        : ((userPrefsClass != null && hasMethodWithReturn(syncCand, "j", boolean.class, userPrefsClass)) ? "j"
+                        : ((userPrefsClass != null && hasMethodWithReturn(syncCand, "i", boolean.class, userPrefsClass)) ? "i" : null));
+
                 String autoTrig = sAutoTargets != null ? sAutoTargets.weatherTriggerMethod : null;
-                String syncTriggerMethod = (autoTrig != null && hasMethod(syncCand, autoTrig, Context.class, boolean.class)) ? autoTrig
-                        : (hasMethod(syncCand, "l", Context.class, boolean.class) ? "l"
-                        : (hasMethod(syncCand, "k", Context.class, boolean.class) ? "k" : null));
-                if (syncCand != null && syncTriggerMethod != null) {
-                    // Prevent Endpoint 14 .o() from triggering a re-entrant weather sync mid-BLE-HTTP-transfer!
-                    String autoNeed = sAutoTargets != null ? sAutoTargets.weatherNeedSyncMethod : null;
-                    String needSyncMethod = (userPrefsClass != null && autoNeed != null && hasMethodWithReturn(syncCand, autoNeed, boolean.class, userPrefsClass)) ? autoNeed
-                            : ((userPrefsClass != null && hasMethodWithReturn(syncCand, "j", boolean.class, userPrefsClass)) ? "j"
-                            : ((userPrefsClass != null && hasMethodWithReturn(syncCand, "i", boolean.class, userPrefsClass)) ? "i" : null));
+                boolean twoArgTrigger = false;
+                String syncTriggerMethod = null;
+                if (autoTrig != null && hasMethod(syncCand, autoTrig, Context.class, boolean.class)) {
+                    syncTriggerMethod = autoTrig;
+                    twoArgTrigger = true;
+                } else if (hasMethod(syncCand, "l", Context.class, boolean.class)) {
+                    syncTriggerMethod = "l";
+                    twoArgTrigger = true;
+                } else if (hasMethod(syncCand, "k", Context.class, boolean.class)) {
+                    syncTriggerMethod = "k";
+                    twoArgTrigger = true;
+                } else if (autoTrig != null && hasMethod(syncCand, autoTrig, Context.class)) {
+                    syncTriggerMethod = autoTrig;
+                } else if (hasMethod(syncCand, "l", Context.class)) {
+                    syncTriggerMethod = "l";
+                }
+
+                if (needSyncMethod != null || syncTriggerMethod != null) {
                     if (needSyncMethod != null) {
                         HookBridge.findAndHookMethod(syncCand, needSyncMethod, userPrefsClass, new HookBridge.MethodHook() {
                             @Override
@@ -981,24 +1081,34 @@ public class NotifyWeatherHook {
                             }
                         });
                     }
-                    final String mSync = syncTriggerMethod;
-                    HookBridge.findAndHookMethod(syncCand, syncTriggerMethod, Context.class, boolean.class, new HookBridge.MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            Context ctx = (Context) param.args[0];
-                            if (ctx != null && sAppContext == null) {
-                                sAppContext = ctx.getApplicationContext();
-                                registerDebugReceiverIfNeeded(sAppContext, cl);
+                    if (syncTriggerMethod != null) {
+                        final String mSync = syncTriggerMethod;
+                        final boolean hasForceArg = twoArgTrigger;
+                        HookBridge.MethodHook trigHook = new HookBridge.MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                Context ctx = (Context) param.args[0];
+                                if (ctx != null && sAppContext == null) {
+                                    sAppContext = ctx.getApplicationContext();
+                                    registerDebugReceiverIfNeeded(sAppContext, cl);
+                                }
+                                loadRealLocationFromPrefs(cl);
+                                logInfo("[WeatherSync." + mSync + "] Starting weather sync"
+                                        + (hasForceArg ? (" (force=" + param.args[1] + ")") : "")
+                                        + ", realCity=" + sRealCityName + ", lat=" + sRealLatitude + ", lon=" + sRealLongitude);
+                                if (ctx != null) {
+                                    triggerAgpsUpdate(ctx, cl, false);
+                                }
                             }
-                            loadRealLocationFromPrefs(cl);
-                            logInfo("[WeatherSync." + mSync + "] Starting weather sync (force=" + param.args[1] + "), realCity=" + sRealCityName
-                                    + ", lat=" + sRealLatitude + ", lon=" + sRealLongitude);
-                            if (ctx != null) {
-                                triggerAgpsUpdate(ctx, cl, false);
-                            }
+                        };
+                        if (twoArgTrigger) {
+                            HookBridge.findAndHookMethod(syncCand, syncTriggerMethod, Context.class, boolean.class, trigHook);
+                        } else {
+                            HookBridge.findAndHookMethod(syncCand, syncTriggerMethod, Context.class, trigHook);
                         }
-                    });
-                    logInfo("Hooked WeatherSync class: " + syncCand.getName() + "." + syncTriggerMethod + "(Context, boolean) & ." + needSyncMethod + "(UserPreferences)");
+                    }
+                    logInfo("Hooked WeatherSync class: " + syncCand.getName() + "." + syncTriggerMethod
+                            + (twoArgTrigger ? "(Context, boolean)" : "(Context)") + " & ." + needSyncMethod + "(UserPreferences)");
                     break;
                 }
             }
@@ -1007,15 +1117,49 @@ public class NotifyWeatherHook {
         }
     }
 
+    private static boolean hasFieldOfType(Class<?> cls, String name, Class<?> type) {
+        if (cls == null || name == null) return false;
+        try {
+            Field f = cls.getDeclaredField(name);
+            return type == null || f.getType() == type;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String resolveWeatherLonField(Class<?> weatherCls) {
+        if (hasFieldOfType(weatherCls, "x", double.class)) return "x"; // v24.1.2 (Lom9)
+        return "w"; // v24.1.1 / v24.0.3 (Loe8/Lre8)
+    }
+
+    private static String resolveWeatherCurrentField(Class<?> weatherCls) {
+        if (hasFieldOfType(weatherCls, "y", boolean.class) && !hasFieldOfType(weatherCls, "z", ArrayList.class)) {
+            return "z"; // v24.1.2 (Lom9.z = Lph1)
+        }
+        return "y"; // v24.1.1 (Loe8.y = Lv51)
+    }
+
+    private static String resolveWeatherDailyField(Class<?> weatherCls) {
+        if (hasFieldOfType(weatherCls, "E", ArrayList.class)) return "E"; // v24.1.2 (Lom9.E = forecasts)
+        return "z"; // v24.1.1 (Loe8.z = forecasts)
+    }
+
+    private static String resolveWeatherHourlyField(Class<?> weatherCls) {
+        if (hasFieldOfType(weatherCls, "I", ArrayList.class)) return "I"; // v24.1.2 (Lom9.I = hourly)
+        if (hasFieldOfType(weatherCls, "A", ArrayList.class)) return "A"; // v24.1.1 (Loe8.A = hourly)
+        return null;
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void sanitizeWeatherDataFeelsLike(Object weatherData) {
         if (weatherData == null) return;
         try {
-            Object currentCond = HookBridge.getObjectField(weatherData, "y"); // Lu51
+            Class<?> wdCls = weatherData.getClass();
+            Object currentCond = HookBridge.getObjectField(weatherData, resolveWeatherCurrentField(wdCls));
             if (currentCond != null) {
                 fixU51FeelsLike(currentCond);
             }
-            ArrayList dailyList = (ArrayList) HookBridge.getObjectField(weatherData, "z");
+            ArrayList dailyList = (ArrayList) HookBridge.getObjectField(weatherData, resolveWeatherDailyField(wdCls));
             if (dailyList != null) {
                 while (dailyList.size() > 7) {
                     dailyList.remove(dailyList.size() - 1);
@@ -1024,7 +1168,8 @@ public class NotifyWeatherHook {
                     fixU51FeelsLike(item);
                 }
             }
-            ArrayList hourlyList = (ArrayList) HookBridge.getObjectField(weatherData, "A"); // ArrayList<Lzo2>
+            String hourlyField = resolveWeatherHourlyField(wdCls);
+            ArrayList hourlyList = hourlyField != null ? (ArrayList) HookBridge.getObjectField(weatherData, hourlyField) : null;
             if (hourlyList != null && !hourlyList.isEmpty()) {
                 Calendar nowCal = Calendar.getInstance();
                 nowCal.set(Calendar.MINUTE, 0);
@@ -1054,50 +1199,68 @@ public class NotifyWeatherHook {
                     hourlyList.addAll(trimmedHourly);
                 }
 
-                float firstTemp = Float.NaN;
-                boolean allIdentical = true;
+                Object firstNonNull = null;
                 for (Object hItem : hourlyList) {
-                    if (hItem == null) continue;
-                    float temp = HookBridge.getFloatField(hItem, "i");
-                    float feels = HookBridge.getFloatField(hItem, "E");
-                    float hum = HookBridge.getFloatField(hItem, "w");
-                    float wind = HookBridge.getFloatField(hItem, "x");
-                    if (Float.isNaN(firstTemp)) {
-                        firstTemp = temp;
-                    } else if (Math.abs(temp - firstTemp) > 0.05f) {
-                        allIdentical = false;
-                    }
-                    if (Math.abs(feels) < 0.01f && Math.abs(temp) > 3.0f) {
-                        double computed = computeApparentTemperature(
-                                temp,
-                                hum > 0 ? hum : 65.0,
-                                wind >= 0 ? wind : 5.0
-                        );
-                        HookBridge.setFloatField(hItem, "E", (float) computed);
-                    }
+                    if (hItem != null) { firstNonNull = hItem; break; }
                 }
-                if (allIdentical && hourlyList.size() > 1 && currentCond != null) {
-                    float minT = HookBridge.getFloatField(currentCond, "i");
-                    float maxT = HookBridge.getFloatField(currentCond, "q");
-                    if (maxT > minT + 0.5f) {
-                        double meanT = (minT + maxT) / 2.0;
-                        double amp = (maxT - minT) / 2.0;
-                        for (Object hItem : hourlyList) {
-                            if (hItem == null) continue;
-                            int epochSec = HookBridge.getIntField(hItem, "f");
-                            Calendar cal = Calendar.getInstance();
-                            if (epochSec > 0) cal.setTimeInMillis(epochSec * 1000L);
-                            int hour = cal.get(Calendar.HOUR_OF_DAY);
-                            double rad = ((hour - 14.0) / 24.0) * 2.0 * Math.PI;
-                            float synthTemp = (float) (Math.round((meanT + amp * Math.cos(rad)) * 10.0) / 10.0);
-                            float hum = HookBridge.getFloatField(hItem, "w");
-                            float wind = HookBridge.getFloatField(hItem, "x");
-                            HookBridge.setFloatField(hItem, "i", synthTemp);
-                            HookBridge.setFloatField(hItem, "E", (float) computeApparentTemperature(
-                                    synthTemp,
-                                    hum > 0 ? hum : 65.0,
-                                    wind >= 0 ? wind : 5.0
-                            ));
+                if (firstNonNull != null) {
+                    Class<?> hCls = firstNonNull.getClass();
+                    // In v24.1.2 (Lc83): x=humidity, y=windSpeed, E=uvIndex (no feelsLike field);
+                    // in v24.1.1 (Lzo2): w=humidity, x=windSpeed, E=feelsLike.
+                    boolean isNewHourlySchema = hasFieldOfType(hCls, "y", float.class) && !hasFieldOfType(hCls, "w", float.class);
+                    String hHumField = isNewHourlySchema ? "x" : "w";
+                    String hWindField = isNewHourlySchema ? "y" : "x";
+                    String hFeelsField = isNewHourlySchema ? null : "E";
+
+                    float firstTemp = Float.NaN;
+                    boolean allIdentical = true;
+                    for (Object hItem : hourlyList) {
+                        if (hItem == null) continue;
+                        float temp = HookBridge.getFloatField(hItem, "i");
+                        float hum = HookBridge.getFloatField(hItem, hHumField);
+                        float wind = HookBridge.getFloatField(hItem, hWindField);
+                        if (Float.isNaN(firstTemp)) {
+                            firstTemp = temp;
+                        } else if (Math.abs(temp - firstTemp) > 0.05f) {
+                            allIdentical = false;
+                        }
+                        if (hFeelsField != null) {
+                            float feels = HookBridge.getFloatField(hItem, hFeelsField);
+                            if (Math.abs(feels) < 0.01f && Math.abs(temp) > 3.0f) {
+                                double computed = computeApparentTemperature(
+                                        temp,
+                                        hum > 0 ? hum : 65.0,
+                                        wind >= 0 ? wind : 5.0
+                                );
+                                HookBridge.setFloatField(hItem, hFeelsField, (float) computed);
+                            }
+                        }
+                    }
+                    if (allIdentical && hourlyList.size() > 1 && currentCond != null) {
+                        float minT = HookBridge.getFloatField(currentCond, "i");
+                        float maxT = HookBridge.getFloatField(currentCond, "q");
+                        if (maxT > minT + 0.5f) {
+                            double meanT = (minT + maxT) / 2.0;
+                            double amp = (maxT - minT) / 2.0;
+                            for (Object hItem : hourlyList) {
+                                if (hItem == null) continue;
+                                int epochSec = HookBridge.getIntField(hItem, "f");
+                                Calendar cal = Calendar.getInstance();
+                                if (epochSec > 0) cal.setTimeInMillis(epochSec * 1000L);
+                                int hour = cal.get(Calendar.HOUR_OF_DAY);
+                                double rad = ((hour - 14.0) / 24.0) * 2.0 * Math.PI;
+                                float synthTemp = (float) (Math.round((meanT + amp * Math.cos(rad)) * 10.0) / 10.0);
+                                HookBridge.setFloatField(hItem, "i", synthTemp);
+                                if (hFeelsField != null) {
+                                    float hum = HookBridge.getFloatField(hItem, hHumField);
+                                    float wind = HookBridge.getFloatField(hItem, hWindField);
+                                    HookBridge.setFloatField(hItem, hFeelsField, (float) computeApparentTemperature(
+                                            synthTemp,
+                                            hum > 0 ? hum : 65.0,
+                                            wind >= 0 ? wind : 5.0
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -1109,20 +1272,27 @@ public class NotifyWeatherHook {
     private static void fixU51FeelsLike(Object u51) {
         if (u51 == null) return;
         try {
-            float curT = HookBridge.getFloatField(u51, "w");
+            Class<?> c = u51.getClass();
+            boolean isNewDailySchema = hasFieldOfType(c, "p0", float.class) && hasFieldOfType(c, "M", float.class);
+            String tempField = isNewDailySchema ? "x" : "w";
+            String feelsField = isNewDailySchema ? "p0" : "L";
+            String humField = isNewDailySchema ? "M" : "B";
+            String windField = isNewDailySchema ? "N" : "C";
+
+            float curT = HookBridge.getFloatField(u51, tempField);
             float minT = HookBridge.getFloatField(u51, "i");
             float maxT = HookBridge.getFloatField(u51, "q");
             double baseT = curT != 0 ? curT : ((minT != 0 && maxT != 0) ? (minT + maxT) / 2.0 : (maxT != 0 ? maxT : minT));
-            float feels = HookBridge.getFloatField(u51, "L");
-            float hum = HookBridge.getFloatField(u51, "B");
-            float wind = HookBridge.getFloatField(u51, "C");
+            float feels = HookBridge.getFloatField(u51, feelsField);
+            float hum = HookBridge.getFloatField(u51, humField);
+            float wind = HookBridge.getFloatField(u51, windField);
             if (Math.abs(feels) < 0.01f && Math.abs(baseT) > 3.0) {
                 double computed = computeApparentTemperature(
                         baseT,
                         hum > 0 ? hum : 65.0,
                         wind >= 0 ? wind : 5.0
                 );
-                HookBridge.setFloatField(u51, "L", (float) computed);
+                HookBridge.setFloatField(u51, feelsField, (float) computed);
             }
         } catch (Throwable ignored) {
         }
@@ -1563,7 +1733,7 @@ public class NotifyWeatherHook {
                         if (respWrapper == null) return;
                         try {
                             Object bleMgr = param.args[0];
-                            Context ctx = bleMgr != null ? (Context) HookBridge.getObjectField(bleMgr, "B") : sAppContext;
+                            Context ctx = getBleManagerContext(bleMgr);
                             Class<?> userPrefsClass = findClassSafe(cl, "com.mc.miband1.model.UserPreferences");
                             Object prefs = (userPrefsClass != null && ctx != null)
                                     ? HookBridge.callStaticMethod(userPrefsClass, "getInstance", ctx)
@@ -1615,13 +1785,13 @@ public class NotifyWeatherHook {
         try {
             loadRealLocationFromPrefs(cl);
 
-            // In Lnf8/Lkf8 (extends Lbx), field 'b' is com.mc.miband1.bluetooth.BLEManager, and bleMgr.B is Context
+            // In Lnf8/Lkf8/Lln9 (extends baseEp), field 'b' is BLEManager; Context is field C (v24.1.2) or B (v24.1.1)
             Object bleMgr = null;
             Context ctx = sAppContext;
             try {
                 bleMgr = HookBridge.getObjectField(ep14Instance, "b");
                 if (bleMgr != null) {
-                    Context c = (Context) HookBridge.getObjectField(bleMgr, "B");
+                    Context c = getBleManagerContext(bleMgr);
                     if (c != null) ctx = c;
                 }
             } catch (Throwable ignored) {
@@ -2050,13 +2220,18 @@ public class NotifyWeatherHook {
                 }
             }
 
-            // 6.4 Hook single-hour JSON item builder: w(...) in Lq38, y(...) in Lz38, o(...) in Lmh7
-            String singleHourMethod = hasMethod(builderClass, "w", long.class, String.class, double.class, double.class,
-                    double.class, int.class, int.class, double.class, Double.class, Double.class, double.class, boolean.class) ? "w"
-                    : (hasMethod(builderClass, "y", long.class, String.class, double.class, double.class,
-                    double.class, int.class, int.class, double.class, Double.class, Double.class, double.class, boolean.class) ? "y"
-                    : (hasMethod(builderClass, "o", long.class, String.class, double.class, double.class,
-                    double.class, int.class, int.class, double.class, Double.class, Double.class, double.class, boolean.class) ? "o" : null));
+            // 6.4 Hook single-hour JSON item builder dynamically (s in Lnm3 v24.1.2, w in Lq38 v24.1.1, y in Lz38)
+            Class<?>[] singleHourParams = new Class<?>[]{
+                    long.class, String.class, double.class, double.class, double.class,
+                    int.class, int.class, double.class, Double.class, Double.class, double.class, boolean.class
+            };
+            String singleHourMethod = null;
+            for (Method dm : builderClass.getDeclaredMethods()) {
+                if (java.util.Arrays.equals(dm.getParameterTypes(), singleHourParams)) {
+                    singleHourMethod = dm.getName();
+                    break;
+                }
+            }
             if (singleHourMethod != null) {
                 HookBridge.findAndHookMethod(builderClass, singleHourMethod,
                         long.class, String.class, double.class, double.class, double.class,
@@ -2242,14 +2417,20 @@ public class NotifyWeatherHook {
     private void hookWeatherActivityUI(final ClassLoader cl) {
         try {
             Class<?> weatherActClass = findClassSafe(cl, "com.mc.miband1.ui.weather.WeatherActivity");
-            if (weatherActClass != null && hasMethod(weatherActClass, "p0")) {
-                HookBridge.findAndHookMethod(weatherActClass, "p0", new HookBridge.MethodHook() {
+            String autoWaMethod = sAutoTargets != null ? sAutoTargets.weatherActivityManualUpdateMethod : null;
+            String weatherActManualMethod = (weatherActClass != null && autoWaMethod != null && hasMethod(weatherActClass, autoWaMethod)) ? autoWaMethod
+                    : ((weatherActClass != null && hasMethod(weatherActClass, "q0")) ? "q0"
+                    : ((weatherActClass != null && hasMethod(weatherActClass, "p0")) ? "p0"
+                    : ((weatherActClass != null && hasMethod(weatherActClass, "n0")) ? "n0" : null)));
+            if (weatherActClass != null && weatherActManualMethod != null) {
+                final String wm = weatherActManualMethod;
+                HookBridge.findAndHookMethod(weatherActClass, weatherActManualMethod, new HookBridge.MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
                             if (param.thisObject instanceof Context) {
                                 Context ctx = (Context) param.thisObject;
-                                logInfo("[WeatherActivity.p0] Manual update clicked -> triggering AGPS update & location reload");
+                                logInfo("[WeatherActivity." + wm + "] Manual update clicked -> triggering AGPS update & location reload");
                                 loadRealLocationFromPrefs(cl);
                                 triggerAgpsUpdate(ctx, cl, false);
                             }
@@ -2257,7 +2438,7 @@ public class NotifyWeatherHook {
                         }
                     }
                 });
-                logInfo("Hooked WeatherActivity manual update method: WeatherActivity.p0()");
+                logInfo("Hooked WeatherActivity manual update method: WeatherActivity." + weatherActManualMethod + "()");
                 return;
             }
             Class<?> clickClass = findClassSafe(cl, "dy", "se8", "cd8");
@@ -2400,7 +2581,7 @@ public class NotifyWeatherHook {
                 Object w7 = callUserPrefsWeatherData(userPrefs, cl);
                 if (w7 != null) {
                     double wLat = HookBridge.getDoubleField(w7, "q");
-                    double wLon = HookBridge.getDoubleField(w7, "w");
+                    double wLon = HookBridge.getDoubleField(w7, resolveWeatherLonField(w7.getClass()));
                     if (Math.abs(wLat) > 0.001 || Math.abs(wLon) > 0.001) {
                         sRealLatitude = wLat;
                         sRealLongitude = wLon;
@@ -2436,7 +2617,7 @@ public class NotifyWeatherHook {
                         if (w7 != null) {
                             String wCity = (String) HookBridge.getObjectField(w7, "i");
                             double wLat = HookBridge.getDoubleField(w7, "q");
-                            double wLon = HookBridge.getDoubleField(w7, "w");
+                            double wLon = HookBridge.getDoubleField(w7, resolveWeatherLonField(w7.getClass()));
                             if (wCity != null && !wCity.trim().isEmpty()
                                     && !"Hengke Village".equalsIgnoreCase(wCity.trim())
                                     && !"興隆里".equals(wCity.trim())) {
@@ -2524,17 +2705,33 @@ public class NotifyWeatherHook {
     // =========================================================================
     private void hookAgpsFixPipeline(final ClassLoader cl) {
         try {
-            // 1. Hook UpdateFirmwareActivity.p0() -> prevent returning 1 (legacy CEP) on Balance 2 (Zepp OS 6)
+            // 1. Hook UpdateFirmwareActivity AGPS type method dynamically (n0()I in v24.1.2, p0()I in v24.1.1)
             Class<?> updFwClass = findClassSafe(cl, "com.mc.miband1.ui.updateFirmware.UpdateFirmwareActivity");
-            if (updFwClass != null && hasMethod(updFwClass, "p0")) {
-                HookBridge.findAndHookMethod(updFwClass, "p0", new HookBridge.MethodHook() {
+            String updFwTypeMethod = null;
+            if (updFwClass != null) {
+                if (hasMethodWithReturn(updFwClass, "p0", int.class)) {
+                    updFwTypeMethod = "p0";
+                } else if (hasMethodWithReturn(updFwClass, "n0", int.class)) {
+                    updFwTypeMethod = "n0";
+                } else {
+                    for (Method dm : updFwClass.getDeclaredMethods()) {
+                        if (dm.getParameterTypes().length == 0 && dm.getReturnType() == int.class) {
+                            updFwTypeMethod = dm.getName();
+                            break;
+                        }
+                    }
+                }
+            }
+            if (updFwClass != null && updFwTypeMethod != null) {
+                final String ufm = updFwTypeMethod;
+                HookBridge.findAndHookMethod(updFwClass, updFwTypeMethod, new HookBridge.MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         if (!isAgpsFixEnabled(cl)) return;
                         Integer res = (Integer) param.getResult();
                         if (res == null || res == 1) {
                             param.setResult(AGPS_MODE_EPO);
-                            logInfo("[UpdateFirmwareActivity.p0] Overrode legacy CEP (1) -> 2 (Zepp OS 6 UIHH ELPO/EPO)");
+                            logInfo("[UpdateFirmwareActivity." + ufm + "] Overrode legacy CEP (1) -> 2 (Zepp OS 6 UIHH ELPO/EPO)");
                         }
                     }
                 });
@@ -2568,7 +2765,24 @@ public class NotifyWeatherHook {
                             if (target == null || !target.getClass().getName().endsWith("UpdateFirmwareActivity")) {
                                 return;
                             }
-                            android.app.ProgressDialog pd = (android.app.ProgressDialog) HookBridge.getObjectField(target, "R");
+                            android.app.ProgressDialog pd = null;
+                            try {
+                                for (Field pdf : target.getClass().getDeclaredFields()) {
+                                    if (!java.lang.reflect.Modifier.isStatic(pdf.getModifiers())
+                                            && android.app.ProgressDialog.class.isAssignableFrom(pdf.getType())) {
+                                        pdf.setAccessible(true);
+                                        pd = (android.app.ProgressDialog) pdf.get(target);
+                                        break;
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                            if (pd == null) {
+                                try {
+                                    pd = (android.app.ProgressDialog) HookBridge.getObjectField(target, "R");
+                                } catch (Throwable ignored) {
+                                }
+                            }
                             if (ACTION_NOTIFY_FW_PROGRESS_UUID.equals(action) || "com.mc.miband.firmware.progress".equals(action)) {
                                 int pct = intent.hasExtra("progress")
                                         ? intent.getIntExtra("progress", 0)
@@ -2629,6 +2843,44 @@ public class NotifyWeatherHook {
                 logInfo("Hooked " + uvClass.getName() + "." + agpsPackMethod + "(Context) for Zepp OS 6 ELPO/EPO UIHH packaging");
             }
 
+            // 3b. Hook Notify v24.1.2+ UIHH validator (Le49.b([B)Le49;) so valid ELPO containers (tags 0x95~0x98,
+            //     which Notify's Lf49 enum omits) aren't rejected as "Invalid AGPS container" before Endpoint 0x42 handshake
+            Class<?> uihhParserClass = resolveTargetClass(cl,
+                    sAutoTargets != null ? sAutoTargets.agpsUihhParserClass : null, "e49", null);
+            String uihhParseMethod = (sAutoTargets != null && sAutoTargets.agpsUihhParseMethod != null)
+                    ? sAutoTargets.agpsUihhParseMethod : "b";
+            if (uihhParserClass != null && hasMethod(uihhParserClass, uihhParseMethod, byte[].class)) {
+                final Class<?> finalParserClass = uihhParserClass;
+                final String finalParseMethod = uihhParseMethod;
+                HookBridge.findAndHookMethod(uihhParserClass, uihhParseMethod, byte[].class, new HookBridge.MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (!isAgpsFixEnabled(cl)) return;
+                        if (param.getResult() != null) return;
+                        try {
+                            byte[] data = (byte[]) param.args[0];
+                            if (data != null && data.length > 42
+                                    && data[0] == 'U' && data[1] == 'I' && data[2] == 'H' && data[3] == 'H'
+                                    && data[32] == 1) {
+                                int firstTag = data[33] & 0xFF;
+                                if (firstTag >= 0x95 && firstTag <= 0x98) {
+                                    java.lang.reflect.Constructor<?> ctor = finalParserClass.getDeclaredConstructor();
+                                    ctor.setAccessible(true);
+                                    Object accepted = ctor.newInstance();
+                                    param.setResult(accepted);
+                                    logInfo("[" + finalParserClass.getSimpleName() + "." + finalParseMethod
+                                            + "] Accepted Zepp OS 6 ELPO UIHH container (tag=0x"
+                                            + Integer.toHexString(firstTag) + ", " + data.length + "B) for Endpoint 0x42 transfer");
+                                }
+                            }
+                        } catch (Throwable t) {
+                            logError("[AGPS] UIHH validator ELPO bypass failed", t);
+                        }
+                    }
+                });
+                logInfo("Hooked " + uihhParserClass.getName() + "." + uihhParseMethod + "([B) to allow Zepp OS 6 ELPO (0x95~0x98) UIHH containers");
+            }
+
             // 4. Hook auto-resolved agpsPackerClass.<sendMethod> (BLEManager, File, s6) to request HIGH connection priority, log MTU, and track progress
             Class<?> bleMgrClass = findClassSafe(cl, "com.mc.miband1.bluetooth.BLEManager");
             Class<?> s6Class = resolveTargetClass(cl, sAutoTargets != null ? sAutoTargets.agpsEndpointS6Class : null, "s6");
@@ -2662,7 +2914,9 @@ public class NotifyWeatherHook {
                                         } catch (Throwable ignored) {
                                         }
                                     }
-                                    if (hasMethod(bleMgr.getClass(), "S0", int.class, boolean.class)) {
+                                    if (hasMethod(bleMgr.getClass(), "W0", int.class, boolean.class, boolean.class)) {
+                                        HookBridge.callMethod(bleMgr, "W0", 1, false, true);
+                                    } else if (hasMethod(bleMgr.getClass(), "S0", int.class, boolean.class)) {
                                         HookBridge.callMethod(bleMgr, "S0", 1, false);
                                     } else if (hasMethod(bleMgr.getClass(), "V0", int.class, boolean.class)) {
                                         HookBridge.callMethod(bleMgr, "V0", 1, false);
@@ -2672,13 +2926,7 @@ public class NotifyWeatherHook {
                                             gatt.requestConnectionPriority(android.bluetooth.BluetoothGatt.CONNECTION_PRIORITY_HIGH);
                                         }
                                     }
-                                    try {
-                                        Object lo20 = HookBridge.getObjectField(bleMgr, "b");
-                                        if (lo20 != null) {
-                                            currentMtu = HookBridge.getIntField(lo20, "w");
-                                        }
-                                    } catch (Throwable ignored) {
-                                    }
+                                    currentMtu = getNegotiatedBleMtu(bleMgr, -1);
                                 }
                             } catch (Throwable t) {
                                 logError("[" + uvClass.getSimpleName() + "." + sm + "] Failed to boost BLE connection priority", t);
@@ -2692,10 +2940,10 @@ public class NotifyWeatherHook {
                 logInfo("Hooked " + uvClass.getName() + "." + agpsSendMethod + "(BLEManager, File, Ls6) for fast AGPS transfer");
             }
 
-            // 4b. CRITICAL FIX: Hook BLEManager.x1 [v24.1.1] / C1 [v24.0.3] (BluetoothGattCharacteristic, byte[], int) -> use mode=2 (NO 600ms sleep!),
-            // force WRITE_TYPE_NO_RESPONSE when characteristic supports PROPERTY_WRITE_NO_RESPONSE, and protect Lvn7/Lqn7 timeout from 40ms flake.
-            String bleWriteMethod = (bleMgrClass != null && hasMethod(bleMgrClass, "x1", android.bluetooth.BluetoothGattCharacteristic.class, byte[].class, int.class)) ? "x1"
-                    : ((bleMgrClass != null && hasMethod(bleMgrClass, "C1", android.bluetooth.BluetoothGattCharacteristic.class, byte[].class, int.class)) ? "C1" : null);
+            // 4b. CRITICAL FIX: Hook BLEManager.B1 [v24.1.2] / x1 [v24.1.1] / C1 [v24.0.3] (BluetoothGattCharacteristic, byte[], int) -> use mode=2 (NO 600ms sleep!)
+            String bleWriteMethod = (bleMgrClass != null && hasMethod(bleMgrClass, "B1", android.bluetooth.BluetoothGattCharacteristic.class, byte[].class, int.class)) ? "B1"
+                    : ((bleMgrClass != null && hasMethod(bleMgrClass, "x1", android.bluetooth.BluetoothGattCharacteristic.class, byte[].class, int.class)) ? "x1"
+                    : ((bleMgrClass != null && hasMethod(bleMgrClass, "C1", android.bluetooth.BluetoothGattCharacteristic.class, byte[].class, int.class)) ? "C1" : null));
             if (bleMgrClass != null && bleWriteMethod != null) {
                 final String wm = bleWriteMethod;
                 HookBridge.findAndHookMethod(bleMgrClass, bleWriteMethod, android.bluetooth.BluetoothGattCharacteristic.class, byte[].class, int.class, new HookBridge.MethodHook() {
@@ -2771,9 +3019,11 @@ public class NotifyWeatherHook {
             final String ou8TsField = resolvedTsField;
             final String ou8TransferField = resolvedTransferField;
 
+            final String ou8SendMethod = (ou8Class != null && hasMethod(ou8Class, "k")) ? "k"
+                    : ((ou8Class != null && hasMethod(ou8Class, "j")) ? "j" : null);
             if (ou8Class != null) {
-                if (hasMethod(ou8Class, "j")) {
-                    HookBridge.findAndHookMethod(ou8Class, "j", new HookBridge.MethodHook() {
+                if (ou8SendMethod != null) {
+                    HookBridge.findAndHookMethod(ou8Class, ou8SendMethod, new HookBridge.MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             try {
@@ -2801,28 +3051,46 @@ public class NotifyWeatherHook {
                 }
             }
             Class<?> mu8Class = resolveTargetClass(cl, sAutoTargets != null ? sAutoTargets.agpsTimeoutMu8Class : null, "mu8");
-            if (mu8Class != null && hasMethod(mu8Class, "run")) {
+            if (mu8Class != null && ou8Class != null && hasMethod(mu8Class, "run")) {
+                final Class<?> finalOu8Class = ou8Class;
                 HookBridge.findAndHookMethod(mu8Class, "run", new HookBridge.MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         if (!isAgpsFixEnabled(cl)) return;
                         try {
-                            int f = HookBridge.getIntField(param.thisObject, "f");
-                            if (f == 1) {
-                                Object ou8 = HookBridge.getObjectField(param.thisObject, "w");
-                                if (ou8 != null) {
-                                    Object activeTransfer = HookBridge.getObjectField(ou8, ou8TransferField);
-                                    long lastJ = HookBridge.getLongField(ou8, ou8TsField);
-                                    long elapsed = System.currentTimeMillis() - lastJ;
-                                    if (activeTransfer != null && lastJ > 0L && elapsed < 35000L) {
-                                        // Transfer is still active; reschedule timeout without acquiring synchronized(ou8) on Main Thread!
-                                        Object t22 = HookBridge.getObjectField(ou8, "a");
-                                        if (t22 != null) {
-                                            android.os.Handler h = (android.os.Handler) HookBridge.getObjectField(t22, "e");
-                                            if (h != null) {
-                                                h.postDelayed((Runnable) param.thisObject, 5000L);
-                                                param.setResult(null);
+                            // Locate ou8 reference field dynamically (v24.1.2 merged Lc52 uses Object x; v24.1.1 Lmu8 uses w)
+                            Object ou8 = null;
+                            for (Field f : param.thisObject.getClass().getDeclaredFields()) {
+                                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                                f.setAccessible(true);
+                                Object val = f.get(param.thisObject);
+                                if (val != null && finalOu8Class.isInstance(val)) {
+                                    ou8 = val;
+                                    break;
+                                }
+                            }
+                            if (ou8 != null) {
+                                Object activeTransfer = HookBridge.getObjectField(ou8, ou8TransferField);
+                                long lastJ = HookBridge.getLongField(ou8, ou8TsField);
+                                long elapsed = System.currentTimeMillis() - lastJ;
+                                if (activeTransfer != null && lastJ > 0L && elapsed < 35000L) {
+                                    // Transfer is still active; reschedule timeout without acquiring synchronized(ou8) on Main Thread!
+                                    Object t22 = HookBridge.getObjectField(ou8, "a");
+                                    if (t22 != null) {
+                                        android.os.Handler h = null;
+                                        for (Class<?> c = t22.getClass(); c != null && c != Object.class && h == null; c = c.getSuperclass()) {
+                                            for (Field hf : c.getDeclaredFields()) {
+                                                if (!java.lang.reflect.Modifier.isStatic(hf.getModifiers())
+                                                        && android.os.Handler.class.isAssignableFrom(hf.getType())) {
+                                                    hf.setAccessible(true);
+                                                    h = (android.os.Handler) hf.get(t22);
+                                                    break;
+                                                }
                                             }
+                                        }
+                                        if (h != null) {
+                                            h.postDelayed((Runnable) param.thisObject, 5000L);
+                                            param.setResult(null);
                                         }
                                     }
                                 }
@@ -2831,13 +3099,20 @@ public class NotifyWeatherHook {
                         }
                     }
                 });
+                logInfo("Hooked " + ou8Class.getName() + "." + ou8SendMethod + "() & " + mu8Class.getName() + ".run() for AGPS chunk timeout protection");
             }
 
-            // 5. Hook auto-resolved ku8.q(int) and ku8.l(boolean) -> Real-time BLE transfer progress + completion/timeout handling
+            // 5. Hook auto-resolved ku8.<progMethod>(int) and ku8.<doneMethod>(boolean) -> Real-time BLE transfer progress + completion/timeout handling
             Class<?> ku8Class = resolveTargetClass(cl, sAutoTargets != null ? sAutoTargets.agpsProgressKu8Class : null, "ku8");
             if (ku8Class != null) {
-                if (hasMethod(ku8Class, "q", int.class)) {
-                    HookBridge.findAndHookMethod(ku8Class, "q", int.class, new HookBridge.MethodHook() {
+                String ku8ProgM = (sAutoTargets != null && sAutoTargets.agpsProgressMethod != null
+                        && hasMethod(ku8Class, sAutoTargets.agpsProgressMethod, int.class))
+                        ? sAutoTargets.agpsProgressMethod
+                        : (hasMethod(ku8Class, "q", int.class) ? "q"
+                        : (hasMethod(ku8Class, "v", int.class) ? "v" : null));
+                if (ku8ProgM != null) {
+                    final String pmLog = ku8Class.getSimpleName() + "." + ku8ProgM;
+                    HookBridge.findAndHookMethod(ku8Class, ku8ProgM, int.class, new HookBridge.MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             if (!isAgpsFixEnabled(cl)) return;
@@ -2847,7 +3122,7 @@ public class NotifyWeatherHook {
                                 int bytesSent = (Integer) param.args[0];
                                 int total = sCurrentAgpsTotalBytes > 0 ? sCurrentAgpsTotalBytes : 318066;
                                 int pct = Math.max(1, Math.min(98, (int) ((bytesSent * 100L) / total)));
-                                logInfo("[Lku8.q] AGPS BLE chunk sent: " + bytesSent + " / " + total + " bytes (" + pct + "%)");
+                                logInfo("[" + pmLog + "] AGPS BLE chunk sent: " + bytesSent + " / " + total + " bytes (" + pct + "%)");
                                 long now = System.currentTimeMillis();
                                 if (now - sLastProgressBroadcastMs >= 200L || bytesSent >= total) {
                                     sLastProgressBroadcastMs = now;
@@ -2901,9 +3176,7 @@ public class NotifyWeatherHook {
                                     broadcastFirmwareKo(sAppContext, cl);
                                     if (s6Obj != null) {
                                         Object bm7 = HookBridge.getObjectField(s6Obj, "d");
-                                        if (bm7 != null) {
-                                            HookBridge.callMethod(bm7, "e", false);
-                                        }
+                                        callAgpsCompletionCallback(bm7, false);
                                     }
                                     param.setResult(null);
                                     return;
@@ -2934,9 +3207,7 @@ public class NotifyWeatherHook {
                                         recordAgpsUpdateSuccess(sAppContext, cl);
                                         if (s6Obj != null) {
                                             Object bm7 = HookBridge.getObjectField(s6Obj, "d");
-                                            if (bm7 != null) {
-                                                HookBridge.callMethod(bm7, "e", true);
-                                            }
+                                            callAgpsCompletionCallback(bm7, true);
                                         }
                                         queryWatchAgpsConfigOnEndpoint0A(cl);
                                     } catch (Throwable t) {
@@ -2950,7 +3221,7 @@ public class NotifyWeatherHook {
                         }
                     });
                 }
-                logInfo("Hooked Lku8.q(int) and Lku8.l(boolean) for AGPS progress & completion");
+                logInfo("Hooked " + ku8Class.getName() + "." + ku8ProgM + "(int) and ." + ku8DoneM + "(boolean) for AGPS progress & completion");
             }
 
             // 6. Hook Ls6.f(Lxp, int, byte[]) on Endpoint 0x42 to observe watch AGPS install status
@@ -3318,6 +3589,86 @@ public class NotifyWeatherHook {
         return null;
     }
 
+    private static Context getBleManagerContext(Object bleMgr) {
+        if (bleMgr != null) {
+            for (String fName : new String[]{"C", "B"}) {
+                try {
+                    Field f = bleMgr.getClass().getDeclaredField(fName);
+                    if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())
+                            && Context.class.isAssignableFrom(f.getType())) {
+                        f.setAccessible(true);
+                        Context c = (Context) f.get(bleMgr);
+                        if (c != null) return c;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                for (Class<?> cls = bleMgr.getClass(); cls != null && cls != Object.class; cls = cls.getSuperclass()) {
+                    for (Field f : cls.getDeclaredFields()) {
+                        if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())
+                                && Context.class.isAssignableFrom(f.getType())) {
+                            f.setAccessible(true);
+                            Context c = (Context) f.get(bleMgr);
+                            if (c != null) return c;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return sAppContext;
+    }
+
+    private static int getNegotiatedBleMtu(Object bleMgr, int fallback) {
+        if (bleMgr == null) return fallback;
+        try {
+            Object lo20 = HookBridge.getObjectField(bleMgr, "b");
+            if (lo20 != null) {
+                // v24.1.6 Nordic BLE Manager g.y; v24.1.2 g.v; v24.1.1 g.w
+                String autoMtu = sAutoTargets != null ? sAutoTargets.bleMtuField : null;
+                String[] cands = (autoMtu != null && !autoMtu.isEmpty())
+                        ? new String[]{autoMtu, "y", "v", "w"}
+                        : new String[]{"y", "v", "w"};
+                for (String fName : cands) {
+                    try {
+                        int m = HookBridge.getIntField(lo20, fName);
+                        if (m >= 23 && m <= 517) return m;
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
+    private static void callAgpsCompletionCallback(Object cbObj, boolean success) {
+        if (cbObj == null) return;
+        try {
+            Class<?> c = cbObj.getClass();
+            if (hasMethod(c, "g", boolean.class)) {
+                HookBridge.callMethod(cbObj, "g", success);
+                return;
+            }
+            if (hasMethod(c, "e", boolean.class)) {
+                HookBridge.callMethod(cbObj, "e", success);
+                return;
+            }
+            for (Method m : c.getDeclaredMethods()) {
+                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                        && m.getReturnType() == void.class
+                        && m.getParameterTypes().length == 1
+                        && m.getParameterTypes()[0] == boolean.class) {
+                    m.setAccessible(true);
+                    m.invoke(cbObj, success);
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void queryWatchAgpsConfigOnEndpoint0A(ClassLoader cl) {
         try {
             Class<?> bleMgrClass = findClassSafe(cl, "com.mc.miband1.bluetooth.BLEManager");
@@ -3327,9 +3678,32 @@ public class NotifyWeatherHook {
             if (bleMgrClass != null && xm6Class != null && nv0Class != null) {
                 Object bleMgr = getBleManagerInstance(cl);
                 Object nv0Agps = HookBridge.getStaticObjectField(nv0Class, agpsEnumField);
-                if (bleMgr != null && nv0Agps != null && hasMethod(xm6Class, "k", bleMgrClass, nv0Class)) {
-                    HookBridge.callStaticMethod(xm6Class, "k", bleMgr, nv0Agps);
-                    logInfo("[AGPS] Queried watch Endpoint 0x0A for AGPS config group (" + xm6Class.getSimpleName() + ".k / " + nv0Class.getSimpleName() + "." + agpsEnumField + ")");
+                if (bleMgr != null && nv0Agps != null) {
+                    if (hasMethod(xm6Class, "k", bleMgrClass, nv0Class, boolean.class, ArrayList.class)) {
+                        ArrayList<?> items = new ArrayList<>();
+                        Class<?> itemEnumClass = resolveTargetClass(cl,
+                                sAutoTargets != null ? sAutoTargets.agpsConfigItemEnumClass : null, "e41", null);
+                        if (itemEnumClass != null) {
+                            for (Method m : itemEnumClass.getDeclaredMethods()) {
+                                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                                        && m.getParameterTypes().length == 1
+                                        && m.getParameterTypes()[0] == nv0Class
+                                        && ArrayList.class.isAssignableFrom(m.getReturnType())) {
+                                    m.setAccessible(true);
+                                    Object res = m.invoke(null, nv0Agps);
+                                    if (res instanceof ArrayList) {
+                                        items = (ArrayList<?>) res;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        HookBridge.callStaticMethod(xm6Class, "k", bleMgr, nv0Agps, true, items);
+                        logInfo("[AGPS] Queried watch Endpoint 0x0A for AGPS config group (" + xm6Class.getSimpleName() + ".k[4-arg, items=" + items.size() + "] / " + nv0Class.getSimpleName() + "." + agpsEnumField + ")");
+                    } else if (hasMethod(xm6Class, "k", bleMgrClass, nv0Class)) {
+                        HookBridge.callStaticMethod(xm6Class, "k", bleMgr, nv0Agps);
+                        logInfo("[AGPS] Queried watch Endpoint 0x0A for AGPS config group (" + xm6Class.getSimpleName() + ".k / " + nv0Class.getSimpleName() + "." + agpsEnumField + ")");
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -3885,24 +4259,17 @@ public class NotifyWeatherHook {
 
             // Pre-flight check: verify watch BLE connection & Endpoint 0x42 readiness, and boost BLE priority BEFORE sending [0x03, len]
             Object bleMgr = getBleManagerInstance(cl);
-            boolean bleReady = false;
+            boolean bleReady = isBleManagerConnected(bleMgr);
             boolean ep42Ready = false;
             if (bleMgr != null) {
-                try {
-                    bleReady = Boolean.TRUE.equals(HookBridge.getObjectField(bleMgr, "w"));
-                } catch (Throwable ignored) {
+                Object epMgr = findEndpointManagerFromBleManager(bleMgr);
+                if (epMgr != null) {
                     try {
-                        bleReady = Boolean.TRUE.equals(HookBridge.callMethod(bleMgr, "h0"));
-                    } catch (Throwable ignored2) {
-                    }
-                }
-                try {
-                    Object m20 = HookBridge.getObjectField(bleMgr, "t");
-                    if (m20 != null && hasMethod(m20.getClass(), "e", int.class)) {
-                        Object ok = HookBridge.callMethod(m20, "e", 0x42);
+                        Object ok = HookBridge.callMethod(epMgr, "e", 0x42);
                         ep42Ready = (ok instanceof Boolean) && (Boolean) ok;
+                        if (ep42Ready) bleReady = true;
+                    } catch (Throwable ignored) {
                     }
-                } catch (Throwable ignored) {
                 }
             }
             if (!bleReady) {
@@ -3964,6 +4331,51 @@ public class NotifyWeatherHook {
         }
     }
 
+    private static boolean isBleManagerConnected(Object bleMgr) {
+        if (bleMgr == null) return false;
+        // v24.1.2: BLEManager.x (boolean); v24.1.1: BLEManager.w (boolean)
+        for (String bName : new String[]{"x", "w"}) {
+            try {
+                Field f = bleMgr.getClass().getDeclaredField(bName);
+                if (f.getType() == boolean.class) {
+                    f.setAccessible(true);
+                    if (f.getBoolean(bleMgr)) return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return getBluetoothGattFromBleManager(bleMgr) != null;
+    }
+
+    private static Object findEndpointManagerFromBleManager(Object bleMgr) {
+        if (bleMgr == null) return null;
+        // v24.1.2: BLEManager.u (Lh90); v24.1.1: BLEManager.t (Lm20)
+        for (String fName : new String[]{"u", "t"}) {
+            try {
+                Field f = bleMgr.getClass().getDeclaredField(fName);
+                f.setAccessible(true);
+                Object obj = f.get(bleMgr);
+                if (obj != null && hasMethodWithReturn(obj.getClass(), "e", boolean.class, int.class)) {
+                    return obj;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Field f : bleMgr.getClass().getDeclaredFields()) {
+            try {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                f.setAccessible(true);
+                Object obj = f.get(bleMgr);
+                if (obj != null && hasMethodWithReturn(obj.getClass(), "e", boolean.class, int.class)
+                        && hasMethod(obj.getClass(), "b", int.class)) {
+                    return obj;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
     private static void boostBlePriorityHigh(Object bleMgr) {
         if (bleMgr == null) return;
         try {
@@ -3974,7 +4386,9 @@ public class NotifyWeatherHook {
                 } catch (Throwable ignored) {
                 }
             }
-            if (hasMethod(bleMgr.getClass(), "S0", int.class, boolean.class)) {
+            if (hasMethod(bleMgr.getClass(), "W0", int.class, boolean.class, boolean.class)) {
+                HookBridge.callMethod(bleMgr, "W0", 1, false, true);
+            } else if (hasMethod(bleMgr.getClass(), "S0", int.class, boolean.class)) {
                 HookBridge.callMethod(bleMgr, "S0", 1, false);
             } else if (hasMethod(bleMgr.getClass(), "V0", int.class, boolean.class)) {
                 HookBridge.callMethod(bleMgr, "V0", 1, false);
@@ -5382,35 +5796,42 @@ public class NotifyWeatherHook {
     private static void resolveNotificationService50Fields(Class<?> ns50Class) {
         if (ns50Class == null) return;
         try {
-            for (String cand : new String[]{"w0", "z0"}) {
+            // 1. Dynamically resolve static singleton field (d1 in v24.1.6, w0/z0 in older versions)
+            for (Field f : ns50Class.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == ns50Class) {
+                    sNs50InstanceField = f.getName();
+                    break;
+                }
+            }
+            // 2. Resolve Decline & Answer PendingIntent fields (v24.1.6: v0/w0; v24.1.1-24.1.2: T/U; v24.0.3: W/X)
+            String[][] knownPairs = new String[][]{{"T", "U"}, {"W", "X"}, {"v0", "w0"}};
+            for (String[] pair : knownPairs) {
                 try {
-                    Field f = ns50Class.getDeclaredField(cand);
-                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) && f.getType() == ns50Class) {
-                        sNs50InstanceField = cand;
-                        break;
+                    Field f0 = ns50Class.getDeclaredField(pair[0]);
+                    Field f1 = ns50Class.getDeclaredField(pair[1]);
+                    if (!java.lang.reflect.Modifier.isStatic(f0.getModifiers())
+                            && !java.lang.reflect.Modifier.isStatic(f1.getModifiers())
+                            && f0.getType() == android.app.PendingIntent.class
+                            && f1.getType() == android.app.PendingIntent.class) {
+                        sNs50DeclineField = pair[0];
+                        sNs50AnswerField = pair[1];
+                        return;
                     }
                 } catch (Throwable ignored) {
                 }
             }
-            // v24.1.1: T=Decline, U=Answer; v24.0.3: W=Decline, X=Answer
-            try {
-                Field fT = ns50Class.getDeclaredField("T");
-                Field fU = ns50Class.getDeclaredField("U");
-                if (fT.getType() == android.app.PendingIntent.class && fU.getType() == android.app.PendingIntent.class) {
-                    sNs50DeclineField = "T";
-                    sNs50AnswerField = "U";
-                    return;
+            // Generic fallback: first two non-static PendingIntent fields in declaration order (Decline, Answer)
+            List<String> piFields = new ArrayList<>();
+            for (Field f : ns50Class.getDeclaredFields()) {
+                if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())
+                        && f.getType() == android.app.PendingIntent.class) {
+                    piFields.add(f.getName());
                 }
-            } catch (Throwable ignored) {
             }
-            try {
-                Field fW = ns50Class.getDeclaredField("W");
-                Field fX = ns50Class.getDeclaredField("X");
-                if (fW.getType() == android.app.PendingIntent.class && fX.getType() == android.app.PendingIntent.class) {
-                    sNs50DeclineField = "W";
-                    sNs50AnswerField = "X";
-                }
-            } catch (Throwable ignored) {
+            if (piFields.size() >= 2) {
+                java.util.Collections.sort(piFields);
+                sNs50DeclineField = piFields.get(0);
+                sNs50AnswerField = piFields.get(1);
             }
         } catch (Throwable ignored) {
         }
@@ -5420,17 +5841,27 @@ public class NotifyWeatherHook {
         try {
             Class<?> ns50Class = findClassSafe(cl, "com.mc.miband1.NotificationService50");
             resolveNotificationService50Fields(ns50Class);
+            logInfo("[VoipFix] Resolved NotificationService50 fields: instance=" + sNs50InstanceField
+                    + ", decline=" + sNs50DeclineField + ", answer=" + sNs50AnswerField);
             Class<?> yf0Class = resolveTargetClass(cl, sAutoTargets != null ? sAutoTargets.voipNotifyHelperClass : null, "zf0", "yf0");
             Class<?> ba8Class = resolveTargetClass(cl, sAutoTargets != null ? sAutoTargets.voipBa8Class : null, "ba8");
             boolean isV2411Voip = (yf0Class != null && "zf0".equals(yf0Class.getSimpleName()))
                     || (ba8Class != null && ns50Class != null && hasMethod(ba8Class, "f", ns50Class, android.service.notification.StatusBarNotification.class));
 
-            // 10.1 Hook com.mc.miband1.model.d.s6() [v24.1.1] or t6() [v24.0.3] (isVoipCall)
-            // Prevent Le64.run() from entering Ltb.o() ("deviceSpeaker notification mode incoming call")
-            // which spams 20 generic app notifications + cancel packets over 44s, and allow Lqy.run()
-            // to properly stop the ZeppOS Endpoint 0x1E call alert when the VoIP call ends/answers.
+            // 10.1 Hook com.mc.miband1.model.d.<voipCallGetter>() (u6 in v24.1.6, s6 in v24.1.1-24.1.2, t6 in v24.0.3)
+            // Prevent Notify's legacy notification-spam Runnable from spamming 20 generic alerts over 44s,
+            // and allow Endpoint 0x1E native call alert to stop cleanly when VoIP call ends/answers.
             Class<?> callModelClass = findClassSafe(cl, "com.mc.miband1.model.d");
-            String voipGetterMethod = isV2411Voip ? "s6" : "t6";
+            String autoVoipGetter = sAutoTargets != null ? sAutoTargets.voipCallGetterMethod : null;
+            String voipGetterMethod = (callModelClass != null && autoVoipGetter != null && hasMethodWithReturn(callModelClass, autoVoipGetter, boolean.class))
+                    ? autoVoipGetter
+                    : (isV2411Voip ? "s6" : "t6");
+            final java.util.HashSet<String> suppressCallers = new java.util.HashSet<>();
+            suppressCallers.add("e64");
+            suppressCallers.add("qy");
+            if (sAutoTargets != null && sAutoTargets.voipCallSuppressCallers != null) {
+                suppressCallers.addAll(sAutoTargets.voipCallSuppressCallers);
+            }
             if (callModelClass != null && hasMethodWithReturn(callModelClass, voipGetterMethod, boolean.class)) {
                 final String vm = voipGetterMethod;
                 HookBridge.findAndHookMethod(callModelClass, voipGetterMethod, new HookBridge.MethodHook() {
@@ -5442,7 +5873,7 @@ public class NotifyWeatherHook {
                             StackTraceElement[] stack = Thread.currentThread().getStackTrace();
                             for (StackTraceElement el : stack) {
                                 String cn = el.getClassName();
-                                if ("e64".equals(cn) || "qy".equals(cn)) {
+                                if (suppressCallers.contains(cn)) {
                                     logInfo("[VoipFix] Suppressing d." + vm + "() (voipCall=true -> false) in " + cn
                                             + " to use clean ZeppOS Endpoint 0x1E native call alert without 20x notification spam");
                                     param.setResult(false);
@@ -5452,7 +5883,7 @@ public class NotifyWeatherHook {
                         }
                     }
                 });
-                logInfo("[VoipFix] Hooked com.mc.miband1.model.d." + voipGetterMethod + "()");
+                logInfo("[VoipFix] Hooked com.mc.miband1.model.d." + voipGetterMethod + "() (suppressCallers=" + suppressCallers + ")");
             }
 
             // 10.2 Hook Lzf0.t / Lyf0.t (Context, String, String) - VoIP incoming call trigger in Notify
@@ -5526,9 +5957,27 @@ public class NotifyWeatherHook {
                 logInfo("[VoipFix] Hooked Lba8." + ba8ParseMethod + "(NotificationService50, StatusBarNotification)");
             }
 
-            // 10.4 Hook Lba8.b(NotificationService50, String) - VoIP call notification ended/removed
-            if (ba8Class != null && ns50Class != null && hasMethod(ba8Class, "b", ns50Class, String.class)) {
-                HookBridge.findAndHookMethod(ba8Class, "b", ns50Class, String.class, new HookBridge.MethodHook() {
+            // 10.4 Hook Lba8.c [v24.1.6] / Lba8.b [v24.1.1-24.1.2] (NotificationService50, String) - VoIP call notification ended/removed
+            String ba8EndMethod = null;
+            if (ba8Class != null && ns50Class != null) {
+                if (hasMethod(ba8Class, "c", ns50Class, String.class)) {
+                    ba8EndMethod = "c";
+                } else if (hasMethod(ba8Class, "b", ns50Class, String.class)) {
+                    ba8EndMethod = "b";
+                } else {
+                    for (Method dm : ba8Class.getDeclaredMethods()) {
+                        Class<?>[] pts = dm.getParameterTypes();
+                        if (dm.getReturnType() == void.class && pts.length == 2
+                                && pts[0] == ns50Class && pts[1] == String.class) {
+                            ba8EndMethod = dm.getName();
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ba8Class != null && ns50Class != null && ba8EndMethod != null) {
+                final String endTag = ba8Class.getSimpleName() + "." + ba8EndMethod;
+                HookBridge.findAndHookMethod(ba8Class, ba8EndMethod, ns50Class, String.class, new HookBridge.MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         if (!isVoipCallFixEnabled(cl)) return;
@@ -5536,24 +5985,25 @@ public class NotifyWeatherHook {
                         Context ctx = (param.args[0] instanceof Context)
                                 ? ((Context) param.args[0]).getApplicationContext() : sAppContext;
                         // When LINE transitions from incoming ringing notification to active in-call,
-                        // Lba8.b may be called for the ringing notification while AudioManager enters MODE_IN_COMMUNICATION!
+                        // ba8.<endMethod> may be called for the ringing notification while AudioManager enters MODE_IN_COMMUNICATION!
                         getVoipHandler().postDelayed(() -> {
                             if (isPhoneInVoipCommunication(ctx)) {
                                 sVoipCallAnswered = true;
                                 if (sLastVoipAnsweredMs == 0L) sLastVoipAnsweredMs = System.currentTimeMillis();
                                 if (shouldRouteVoipToWatch(ctx, cl)) {
-                                    logInfo("[VoipFix] Lba8.b called for " + pkg + " while in MODE_IN_COMMUNICATION (answered from watch) -> Routing audio to watch...");
-                                    routeVoipAudioToWatch(ctx, cl, "Lba8.b transition to MODE_IN_COMMUNICATION (watch answered)");
+                                    logInfo("[VoipFix] " + endTag + " called for " + pkg + " while in MODE_IN_COMMUNICATION (answered from watch) -> Routing audio to watch...");
+                                    routeVoipAudioToWatch(ctx, cl, endTag + " transition to MODE_IN_COMMUNICATION (watch answered)");
                                 } else {
-                                    logInfo("[VoipFix] Lba8.b called for " + pkg + " while in MODE_IN_COMMUNICATION, but call was answered on PHONE / BT Earbuds -> keeping phone/earbuds audio priority!");
+                                    logInfo("[VoipFix] " + endTag + " called for " + pkg + " while in MODE_IN_COMMUNICATION, but call was answered on PHONE / BT Earbuds -> keeping phone/earbuds audio priority!");
                                 }
                             } else if (!isPhoneInVoipCommunication(ctx) && sVoipVirtualScoStarted) {
-                                logInfo("[VoipFix] VoIP call ended (Lba8.b & not in communication) -> releasing watch SCO audio");
-                                stopVoipWatchAudioRouting(ctx, "Lba8.b call ended");
+                                logInfo("[VoipFix] VoIP call ended (" + endTag + " & not in communication) -> releasing watch SCO audio");
+                                stopVoipWatchAudioRouting(ctx, endTag + " call ended");
                             }
                         }, 300L);
                     }
                 });
+                logInfo("[VoipFix] Hooked " + ba8Class.getName() + "." + ba8EndMethod + "(NotificationService50, String)");
             }
 
             // 10.5 Hook Lq25.f [v24.1.1] / Lpa5.f [v24.0.3] (Lxp, int, byte[]) - ZeppOS Endpoint 0x1E incoming BLE commands from watch
@@ -7403,16 +7853,8 @@ public class NotifyWeatherHook {
             } catch (Throwable ignored) {
             }
 
-            // Read negotiated MTU safely
-            int negotiatedMtu = 23;
-            try {
-                Object lo20 = HookBridge.getObjectField(bleMgr, "b");
-                if (lo20 != null) {
-                    int m = HookBridge.getIntField(lo20, "w");
-                    if (m >= 23 && m <= 517) negotiatedMtu = m;
-                }
-            } catch (Throwable ignored) {
-            }
+            // Read negotiated MTU safely (v24.1.2: g.v; v24.1.1: g.w)
+            int negotiatedMtu = getNegotiatedBleMtu(bleMgr, 23);
             int blePacketSize = Math.max(20, Math.min(negotiatedMtu - 3, 240));
             logInfo("[ZeppDfuV5] START install '" + label + "': size=" + totalSize
                     + ", crc32=0x" + Long.toHexString(totalCrc) + ", mtu=" + negotiatedMtu + ", pktSize=" + blePacketSize);

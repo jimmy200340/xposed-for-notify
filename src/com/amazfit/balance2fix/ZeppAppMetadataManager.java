@@ -181,7 +181,34 @@ public final class ZeppAppMetadataManager {
                 HookBridge.logInfo(TAG, "[AppMeta] ZeppOsAppsStoreActivity not found; skipping hook");
                 return;
             }
-            HookBridge.findAndHookMethod(storeCls, "l0", new HookBridge.MethodHook() {
+            // Dynamically locate the 0-arg void refresh method (j0 in v24.1.2, l0 in v24.1.1)
+            String targetMethod = null;
+            for (String cand : new String[]{"j0", "l0", "k0", "m0"}) {
+                try {
+                    Method m = storeCls.getDeclaredMethod(cand);
+                    if (m.getReturnType() == void.class) {
+                        targetMethod = cand;
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (targetMethod == null) {
+                for (Method m : storeCls.getDeclaredMethods()) {
+                    String n = m.getName();
+                    if (m.getParameterTypes().length == 0 && m.getReturnType() == void.class
+                            && !n.startsWith("on") && !n.contains("$")) {
+                        targetMethod = n;
+                        break;
+                    }
+                }
+            }
+            if (targetMethod == null) {
+                HookBridge.logError(TAG, "[AppMeta] Could not locate refresh method on ZeppOsAppsStoreActivity", null);
+                return;
+            }
+            final String hookedName = targetMethod;
+            HookBridge.findAndHookMethod(storeCls, targetMethod, new HookBridge.MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     if (!(param.thisObject instanceof Activity)) return;
@@ -193,7 +220,7 @@ public final class ZeppAppMetadataManager {
                     }
                 }
             });
-            HookBridge.logInfo(TAG, "[AppMeta] Hooked ZeppOsAppsStoreActivity.l0() successfully");
+            HookBridge.logInfo(TAG, "[AppMeta] Hooked ZeppOsAppsStoreActivity." + hookedName + "() successfully");
         } catch (Throwable t) {
             HookBridge.logError(TAG, "[AppMeta] hookZeppOsAppsStoreActivity failed", t);
         }
@@ -340,15 +367,36 @@ public final class ZeppAppMetadataManager {
         ensureCatalogLoaded(appCtx);
         seedBundledHaZpkIfNeeded(appCtx);
 
-        List<?> displayList = getFieldAsList(act, "x");
-        Object adapter = getFieldObject(act, "w");
-        List<?> adapterList = adapter != null ? getFieldAsList(adapter, "f") : null;
-
+        // Dynamically find adapter (ZeppOsAppsStoreActivity$a: x in v24.1.2, w in v24.1.1) and item lists (y/M/N in v24.1.2, x in v24.1.1)
+        Object adapter = null;
         List<Object> allItems = new ArrayList<>();
-        if (displayList != null) allItems.addAll(displayList);
-        if (adapterList != null && adapterList != displayList) {
-            for (Object o : adapterList) {
-                if (!allItems.contains(o)) allItems.add(o);
+        for (Field f : act.getClass().getDeclaredFields()) {
+            try {
+                f.setAccessible(true);
+                Object val = f.get(act);
+                if (val == null) continue;
+                String tName = val.getClass().getName();
+                if (adapter == null && tName.contains("ZeppOsAppsStoreActivity$")) {
+                    adapter = val;
+                } else if (val instanceof List) {
+                    for (Object o : (List<?>) val) {
+                        if (o != null && o.getClass().getName().contains("ZeppOsAppsStoreActivity$")
+                                && !allItems.contains(o)) {
+                            allItems.add(o);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (adapter != null) {
+            List<?> adapterList = getFieldAsList(adapter, "f");
+            if (adapterList != null) {
+                for (Object o : adapterList) {
+                    if (o != null && !allItems.contains(o)) {
+                        allItems.add(o);
+                    }
+                }
             }
         }
         if (allItems.isEmpty()) return;

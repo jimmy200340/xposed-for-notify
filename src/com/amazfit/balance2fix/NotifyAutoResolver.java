@@ -32,7 +32,7 @@ import java.util.zip.ZipFile;
  */
 public final class NotifyAutoResolver {
 
-    private static final String CACHE_SCHEMA_VERSION = "1.3";
+    private static final String CACHE_SCHEMA_VERSION = "1.8";
 
     private static final String DESC_BLE_MANAGER = "Lcom/mc/miband1/bluetooth/BLEManager;";
     private static final String DESC_GATT_CALLBACK = "Landroid/bluetooth/BluetoothGattCallback;";
@@ -123,17 +123,25 @@ public final class NotifyAutoResolver {
         public String agpsWaitQn7Class;           // e.g. vn7 / qn7
         public String agpsTransferOu8Class;       // e.g. ou8
         public String agpsTimeoutMu8Class;        // e.g. mu8
-        public String agpsProgressKu8Class;       // e.g. ku8 / ci
-        public String agpsProgressDoneMethod;     // e.g. l / o (Z)V
-        public String agpsCapXm6Class;            // e.g. bn6 / xm6
-        public String agpsConfigGroupEnumClass;   // e.g. mv0 / nv0
+        public String agpsProgressKu8Class;       // e.g. ku8 / ci / kaa
+        public String agpsProgressMethod;         // e.g. q / v (I)V
+        public String agpsProgressDoneMethod;     // e.g. l / j (Z)V
+        public String bleMtuField;                // e.g. y (24.1.6) / v (24.1.2) / w (24.1.1) on no.nordicsemi.android.ble.g
+        public String agpsCapXm6Class;            // e.g. bn6 / xm6 / jr7 / lu7
+        public String agpsConfigGroupEnumClass;   // e.g. mv0 / nv0 / j41 / h51
         public String agpsConfigGroupField;       // e.g. q (AGPS enum constant field)
-        public String fwRecvClass;                // e.g. mj4 / lj4
+        public String agpsConfigItemEnumClass;    // e.g. e41 (4-arg jr7.k ArrayList item enum in v24.1.2+)
+        public String agpsUihhParserClass;        // e.g. e49 / w79 (UIHH container validator in v24.1.2+)
+        public String agpsUihhParseMethod;        // e.g. b ([B)Le49;
+        public String fwRecvClass;                // e.g. mj4 / lj4 / f95 / kb5
+        public String weatherActivityManualUpdateMethod; // e.g. q0 (24.1.6) / n0 (24.1.2) / p0 (24.1.1)
 
         // --- VoIP Call Pipeline ---
-        public String voipNotifyHelperClass;      // e.g. zf0 / yf0
-        public String voipBa8Class;               // e.g. ba8
-        public String voipWatchAnswerClass;       // e.g. q25 / pa5
+        public String voipNotifyHelperClass;      // e.g. zf0 / yf0 / po0 / bp0
+        public String voipBa8Class;               // e.g. ba8 / ph9 / nl9
+        public String voipWatchAnswerClass;       // e.g. q25 / pa5 / k36 / m56
+        public String voipCallGetterMethod;       // e.g. u6 (24.1.6) / s6 (24.1.1-24.1.2) / t6 (24.0.3) on model.d
+        public final List<String> voipCallSuppressCallers = new ArrayList<>(); // e.g. h50, my4
 
         // --- GATT Callback Subclasses (for Official Zepp DfuV5 Installer) ---
         public final List<String> gattCallbackClasses = new ArrayList<>();
@@ -213,13 +221,16 @@ public final class NotifyAutoResolver {
                     + ", qn7=" + agpsWaitQn7Class
                     + ", ou8=" + agpsTransferOu8Class
                     + ", mu8=" + agpsTimeoutMu8Class
-                    + ", ku8=" + agpsProgressKu8Class + "." + agpsProgressDoneMethod
+                    + ", ku8=" + agpsProgressKu8Class + "(" + agpsProgressMethod + "/" + agpsProgressDoneMethod + ")"
+                    + ", mtu=" + bleMtuField
+                    + ", waUpd=" + weatherActivityManualUpdateMethod
                     + ", xm6=" + agpsCapXm6Class
                     + ", nv0=" + agpsConfigGroupEnumClass + "." + agpsConfigGroupField
                     + ", fwRecv=" + fwRecvClass
                     + " | voipHelper=" + voipNotifyHelperClass
                     + ", ba8=" + voipBa8Class
-                    + ", pa5=" + voipWatchAnswerClass + "]";
+                    + ", pa5=" + voipWatchAnswerClass
+                    + ", voipGet=" + voipCallGetterMethod + voipCallSuppressCallers + "]";
         }
 
         public Properties toProperties() {
@@ -263,14 +274,27 @@ public final class NotifyAutoResolver {
             put(p, "agpsTransferOu8Class", agpsTransferOu8Class);
             put(p, "agpsTimeoutMu8Class", agpsTimeoutMu8Class);
             put(p, "agpsProgressKu8Class", agpsProgressKu8Class);
+            put(p, "agpsProgressMethod", agpsProgressMethod);
             put(p, "agpsProgressDoneMethod", agpsProgressDoneMethod);
+            put(p, "bleMtuField", bleMtuField);
             put(p, "agpsCapXm6Class", agpsCapXm6Class);
             put(p, "agpsConfigGroupEnumClass", agpsConfigGroupEnumClass);
             put(p, "agpsConfigGroupField", agpsConfigGroupField);
+            put(p, "agpsConfigItemEnumClass", agpsConfigItemEnumClass);
+            put(p, "agpsUihhParserClass", agpsUihhParserClass);
+            put(p, "agpsUihhParseMethod", agpsUihhParseMethod);
             put(p, "fwRecvClass", fwRecvClass);
+            put(p, "weatherActivityManualUpdateMethod", weatherActivityManualUpdateMethod);
             put(p, "voipNotifyHelperClass", voipNotifyHelperClass);
             put(p, "voipBa8Class", voipBa8Class);
             put(p, "voipWatchAnswerClass", voipWatchAnswerClass);
+            put(p, "voipCallGetterMethod", voipCallGetterMethod);
+            StringBuilder vc = new StringBuilder();
+            for (int i = 0; i < voipCallSuppressCallers.size(); i++) {
+                if (i > 0) vc.append(",");
+                vc.append(voipCallSuppressCallers.get(i));
+            }
+            p.setProperty("voipCallSuppressCallers", vc.toString());
             StringBuilder gcb = new StringBuilder();
             for (int i = 0; i < gattCallbackClasses.size(); i++) {
                 if (i > 0) gcb.append(",");
@@ -326,14 +350,27 @@ public final class NotifyAutoResolver {
             r.agpsTransferOu8Class = p.getProperty("agpsTransferOu8Class");
             r.agpsTimeoutMu8Class = p.getProperty("agpsTimeoutMu8Class");
             r.agpsProgressKu8Class = p.getProperty("agpsProgressKu8Class");
+            r.agpsProgressMethod = p.getProperty("agpsProgressMethod");
             r.agpsProgressDoneMethod = p.getProperty("agpsProgressDoneMethod");
+            r.bleMtuField = p.getProperty("bleMtuField");
             r.agpsCapXm6Class = p.getProperty("agpsCapXm6Class");
             r.agpsConfigGroupEnumClass = p.getProperty("agpsConfigGroupEnumClass");
             r.agpsConfigGroupField = p.getProperty("agpsConfigGroupField");
+            r.agpsConfigItemEnumClass = p.getProperty("agpsConfigItemEnumClass");
+            r.agpsUihhParserClass = p.getProperty("agpsUihhParserClass");
+            r.agpsUihhParseMethod = p.getProperty("agpsUihhParseMethod");
             r.fwRecvClass = p.getProperty("fwRecvClass");
+            r.weatherActivityManualUpdateMethod = p.getProperty("weatherActivityManualUpdateMethod");
             r.voipNotifyHelperClass = p.getProperty("voipNotifyHelperClass");
             r.voipBa8Class = p.getProperty("voipBa8Class");
             r.voipWatchAnswerClass = p.getProperty("voipWatchAnswerClass");
+            r.voipCallGetterMethod = p.getProperty("voipCallGetterMethod");
+            String vc = p.getProperty("voipCallSuppressCallers", "");
+            if (!vc.isEmpty()) {
+                for (String s : vc.split(",")) {
+                    if (!s.trim().isEmpty()) r.voipCallSuppressCallers.add(s.trim());
+                }
+            }
             String gcb = p.getProperty("gattCallbackClasses", "");
             if (!gcb.isEmpty()) {
                 for (String s : gcb.split(",")) {
@@ -655,12 +692,12 @@ public final class NotifyAutoResolver {
                 }
             }
 
-            // 2E. Expand agpsCapXm6Class (subclass of baseEndpointClass with method taking (BLEManager, configGroupEnum))
+            // 2E. Expand agpsCapXm6Class (subclass of baseEndpointClass with method taking (BLEManager, configGroupEnum, ...))
             if (out.agpsCapXm6Class == null && baseEpDesc != null && configGroupDesc != null) {
                 int baseIdx = dex.findTypeIndex(baseEpDesc);
                 int cfgIdx = dex.findTypeIndex(configGroupDesc);
                 if (baseIdx >= 0 && cfgIdx >= 0) {
-                    String foundXm6 = findSubclassWithMethodParams(dex, baseIdx, DESC_BLE_MANAGER, configGroupDesc);
+                    String foundXm6 = findSubclassWithMethodParams(dex, baseIdx, DESC_BLE_MANAGER, configGroupDesc, out);
                     if (foundXm6 != null) {
                         out.agpsCapXm6Class = descriptorToJavaName(foundXm6);
                     }
@@ -712,9 +749,10 @@ public final class NotifyAutoResolver {
         String crcDesc = javaNameToDescriptor(out.agpsCrcClass);
         String rawSenderDesc = javaNameToDescriptor(out.bleRawSenderClass);
 
-        // First resolve ku8 from ku8InitCandidates (classes instantiated inside agpsPacker.<sendMethod> having q(I)V & l(Z)V or referencing AGPS broadcast keys)
+        // First resolve ku8 from ku8InitCandidates (classes instantiated inside agpsPacker.<sendMethod> having (I)V progress & (Z)V done referencing AGPS broadcast keys)
         if (out.agpsProgressKu8Class == null && !ku8InitCandidates.isEmpty()) {
             for (DexReader dex : dexList) {
+                int progUuidIdx = dex.findStringIndex("2bc128ac-7a29-4a68-aad1-f9684058b77f");
                 int[] fwStrIdxs = new int[]{
                         dex.findStringIndex("4436627f-408a-43f1-a12b-983c5b501c01"),
                         dex.findStringIndex("2c1cdc19-8e2f-46c2-9d53-05832e1c0240"),
@@ -728,10 +766,15 @@ public final class NotifyAutoResolver {
                     List<MethodRef> ms = dex.getDefinedMethodsOfClass(tIdx);
                     boolean hasQInt = false, hasLBool = false, hasBoolWithFwStr = false;
                     String boolMethodName = null;
+                    String intProgMethodName = null;
                     for (MethodRef mr : ms) {
                         String pk = dex.getProtoKey(dex.getMethodProtoIdx(mr.methodIdx));
-                        if ("q".equals(mr.methodName) && "(I)V".equals(pk)) hasQInt = true;
-                        if ("(Z)V".equals(pk)) {
+                        if ("(I)V".equals(pk)) {
+                            if ("q".equals(mr.methodName)) hasQInt = true;
+                            if (mr.codeOff > 0 && progUuidIdx >= 0 && dex.bytecodeReferencesString(mr.codeOff, progUuidIdx)) {
+                                intProgMethodName = mr.methodName;
+                            }
+                        } else if ("(Z)V".equals(pk)) {
                             if ("l".equals(mr.methodName)) hasLBool = true;
                             if (mr.codeOff > 0) {
                                 for (int sIdx : fwStrIdxs) {
@@ -744,8 +787,13 @@ public final class NotifyAutoResolver {
                             }
                         }
                     }
-                    if ((hasQInt && hasLBool) || hasBoolWithFwStr) {
+                    if ((hasQInt && hasLBool) || hasBoolWithFwStr || intProgMethodName != null) {
                         out.agpsProgressKu8Class = descriptorToJavaName(candDesc);
+                        if (intProgMethodName != null) {
+                            out.agpsProgressMethod = intProgMethodName;
+                        } else if (hasQInt) {
+                            out.agpsProgressMethod = "q";
+                        }
                         if (boolMethodName != null) {
                             out.agpsProgressDoneMethod = boolMethodName;
                         } else if (hasLBool) {
@@ -779,6 +827,9 @@ public final class NotifyAutoResolver {
                 if (crcMethodIdx >= 0) {
                     expandAgpsTransferOu8(dex, crcMethodIdx, out);
                 }
+            }
+            if (out.agpsTransferOu8Class == null) {
+                expandAgpsTransferOu8ByAnchor(dex, dexList, out);
             }
 
             if (wSyncDesc != null && out.weatherTriggerMethod == null) {
@@ -819,6 +870,108 @@ public final class NotifyAutoResolver {
                         String javaName = descriptorToJavaName(clsDesc);
                         if (javaName != null && !javaName.isEmpty() && !out.gattCallbackClasses.contains(javaName)) {
                             out.gattCallbackClasses.add(javaName);
+                        }
+                    }
+                }
+            }
+            // Resolve bleMtuField on Lno/nordicsemi/android/ble/g; from ou8 (e.g. naa.k() reads g.y in 24.1.6, g.v in 24.1.2, g.w in 24.1.1)
+            if (out.bleMtuField == null && out.agpsTransferOu8Class != null) {
+                int ou8Idx = dex.findTypeIndex(javaNameToDescriptor(out.agpsTransferOu8Class));
+                if (ou8Idx >= 0) {
+                    for (MethodRef m : dex.getDefinedMethodsOfClass(ou8Idx)) {
+                        if (m.codeOff <= 0) continue;
+                        int insnsSize = dex.readInt(m.codeOff + 12);
+                        int insnsStart = m.codeOff + 16;
+                        int pc = 0;
+                        while (pc < insnsSize) {
+                            int unit0 = dex.readUShort(insnsStart + (pc << 1));
+                            int op = unit0 & 0xFF;
+                            int len = getInstructionLength(dex, insnsStart, pc, unit0);
+                            if (len <= 0) break;
+                            if (op == 0x52) { // iget
+                                int fIdx = dex.readUShort(insnsStart + ((pc + 1) << 1));
+                                if ("Lno/nordicsemi/android/ble/g;".equals(dex.getFieldClassDesc(fIdx))
+                                        && "I".equals(dex.getFieldTypeDesc(fIdx))) {
+                                    out.bleMtuField = dex.getFieldName(fIdx);
+                                    break;
+                                }
+                            }
+                            pc += len;
+                        }
+                        if (out.bleMtuField != null) break;
+                    }
+                }
+            }
+
+            // Resolve WeatherActivity manual update ()V method (calls UserPreferences.savePreferences(Context) -> q0 in 24.1.6, n0 in 24.1.2, p0 in 24.1.1)
+            if (out.weatherActivityManualUpdateMethod == null) {
+                int waIdx = dex.findTypeIndex("Lcom/mc/miband1/ui/weather/WeatherActivity;");
+                int savePrefIdx = dex.findMethodIndex(DESC_USER_PREFS, "savePreferences", "(Landroid/content/Context;)Z");
+                if (waIdx >= 0 && savePrefIdx >= 0) {
+                    for (MethodRef m : dex.getDefinedMethodsOfClass(waIdx)) {
+                        if (m.codeOff > 0 && "()V".equals(dex.getProtoKey(dex.getMethodProtoIdx(m.methodIdx)))
+                                && !"<init>".equals(m.methodName) && !"<clinit>".equals(m.methodName)
+                                && dex.bytecodeInvokesMethod(m.codeOff, savePrefIdx)) {
+                            out.weatherActivityManualUpdateMethod = m.methodName;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Resolve com.mc.miband1.model.d voipCall ()Z getter (reads iget-boolean model/d;->voipCall:Z -> u6 in 24.1.6, s6 in 24.1.1-24.1.2, t6 in 24.0.3)
+            if (out.voipCallGetterMethod == null) {
+                int dIdx = dex.findTypeIndex("Lcom/mc/miband1/model/d;");
+                if (dIdx >= 0) {
+                    for (MethodRef m : dex.getDefinedMethodsOfClass(dIdx)) {
+                        if (m.codeOff <= 0 || !"()Z".equals(dex.getProtoKey(dex.getMethodProtoIdx(m.methodIdx)))) continue;
+                        int insnsSize = dex.readInt(m.codeOff + 12);
+                        int insnsStart = m.codeOff + 16;
+                        int pc = 0;
+                        while (pc < insnsSize) {
+                            int unit0 = dex.readUShort(insnsStart + (pc << 1));
+                            int op = unit0 & 0xFF;
+                            int len = getInstructionLength(dex, insnsStart, pc, unit0);
+                            if (len <= 0) break;
+                            if (op == 0x55) { // iget-boolean
+                                int fIdx = dex.readUShort(insnsStart + ((pc + 1) << 1));
+                                if ("Lcom/mc/miband1/model/d;".equals(dex.getFieldClassDesc(fIdx))
+                                        && "voipCall".equals(dex.getFieldName(fIdx))) {
+                                    out.voipCallGetterMethod = m.methodName;
+                                    break;
+                                }
+                            }
+                            pc += len;
+                        }
+                        if (out.voipCallGetterMethod != null) break;
+                    }
+                }
+            }
+        }
+
+        // Resolve obfuscated Runnable callers of com.mc.miband1.model.d.<voipCallGetterMethod>()Z (e.g. h50, my4 in 24.1.6)
+        if (out.voipCallGetterMethod != null && out.voipCallSuppressCallers.isEmpty()) {
+            for (DexReader dex : dexList) {
+                int getterIdx = dex.findMethodIndex("Lcom/mc/miband1/model/d;", out.voipCallGetterMethod, "()Z");
+                if (getterIdx < 0) continue;
+                int runProtoIdx = dex.findProtoIndex("V", new String[0]);
+                if (runProtoIdx < 0) continue;
+                for (int c = 0; c < dex.classDefsSize; c++) {
+                    int base = dex.classDefsOff + c * 32;
+                    int clsTypeIdx = dex.readInt(base);
+                    String clsDesc = dex.getTypeDesc(clsTypeIdx);
+                    if (!isObfuscatedAppClass(clsDesc)) continue;
+                    int classDataOff = dex.readInt(base + 24);
+                    if (classDataOff == 0) continue;
+                    for (MethodRef m : dex.getDefinedMethodsOfClassData(clsTypeIdx, clsDesc, classDataOff)) {
+                        if (m.codeOff > 0 && "run".equals(m.methodName)
+                                && dex.getMethodProtoIdx(m.methodIdx) == runProtoIdx
+                                && dex.bytecodeInvokesMethod(m.codeOff, getterIdx)) {
+                            String cn = descriptorToJavaName(clsDesc);
+                            if (cn != null && !out.voipCallSuppressCallers.contains(cn)) {
+                                out.voipCallSuppressCallers.add(cn);
+                            }
+                            break;
                         }
                     }
                 }
@@ -908,7 +1061,7 @@ public final class NotifyAutoResolver {
         }
     }
 
-    private static String findSubclassWithMethodParams(DexReader dex, int superTypeIdx, String param0, String param1) {
+    private static String findSubclassWithMethodParams(DexReader dex, int superTypeIdx, String param0, String param1, ResolvedTargets out) {
         for (int c = 0; c < dex.classDefsSize; c++) {
             int base = dex.classDefsOff + c * 32;
             if (dex.readInt(base + 8) != superTypeIdx) continue;
@@ -919,7 +1072,28 @@ public final class NotifyAutoResolver {
             List<MethodRef> methods = dex.getDefinedMethodsOfClassData(clsTypeIdx, clsDesc, classDataOff);
             for (MethodRef m : methods) {
                 List<String> pts = dex.getMethodParamDescs(m.methodIdx);
-                if (pts.size() == 2 && param0.equals(pts.get(0)) && param1.equals(pts.get(1))) {
+                if (pts.size() >= 2 && param0.equals(pts.get(0)) && param1.equals(pts.get(1))) {
+                    // v24.1.2+: 4-arg k(BLEManager, Lj41;, Z, ArrayList) check-casts list elements to config item enum (Le41;)
+                    if (out != null && out.agpsConfigItemEnumClass == null && pts.size() >= 4 && m.codeOff > 0) {
+                        int insnsSize = dex.readInt(m.codeOff + 12);
+                        int insnsStart = m.codeOff + 16;
+                        int pc = 0;
+                        while (pc < insnsSize) {
+                            int unit0 = dex.readUShort(insnsStart + (pc << 1));
+                            int op = unit0 & 0xFF;
+                            int len = getInstructionLength(dex, insnsStart, pc, unit0);
+                            if (len <= 0) break;
+                            if (op == 0x1f) { // check-cast
+                                int tIdx = dex.readUShort(insnsStart + ((pc + 1) << 1));
+                                String tDesc = dex.getTypeDesc(tIdx);
+                                if (isObfuscatedAppClass(tDesc)) {
+                                    out.agpsConfigItemEnumClass = descriptorToJavaName(tDesc);
+                                    break;
+                                }
+                            }
+                            pc += len;
+                        }
+                    }
                     return clsDesc;
                 }
             }
@@ -1073,6 +1247,16 @@ public final class NotifyAutoResolver {
                 return;
             }
         }
+        // Notify 24.1.2+: trigger method changed to 1-arg l(Context)V
+        for (MethodRef m : methods) {
+            List<String> pts = dex.getMethodParamDescs(m.methodIdx);
+            if (pts.size() == 1 && DESC_CONTEXT.equals(pts.get(0))
+                    && "V".equals(dex.getMethodReturnDesc(m.methodIdx))
+                    && ("l".equals(m.methodName) || "k".equals(m.methodName))) {
+                out.weatherTriggerMethod = m.methodName;
+                return;
+            }
+        }
     }
 
     private static void expandPlaceJsonBuilder(DexReader dex, int bldTypeIdx, ResolvedTargets out) {
@@ -1159,7 +1343,35 @@ public final class NotifyAutoResolver {
                         pc += len;
                     }
                 }
-                return;
+            } else if (out.agpsUihhParserClass == null
+                    && pts.size() == 1
+                    && DESC_CONTEXT.equals(pts.get(0))
+                    && DESC_FILE.equals(dex.getMethodReturnDesc(m.methodIdx))
+                    && m.codeOff > 0) {
+                // v24.1.2+: z10.c(Context) calls Le49;->b([B)Le49; (UIHH container parser)
+                int insnsSize = dex.readInt(m.codeOff + 12);
+                int insnsStart = m.codeOff + 16;
+                int pc = 0;
+                while (pc < insnsSize) {
+                    int unit0 = dex.readUShort(insnsStart + (pc << 1));
+                    int op = unit0 & 0xFF;
+                    int len = getInstructionLength(dex, insnsStart, pc, unit0);
+                    if (len <= 0) break;
+                    if (op == 0x71 || op == 0x77) { // invoke-static
+                        int calleeIdx = dex.readUShort(insnsStart + ((pc + 1) << 1));
+                        String targetCls = dex.getMethodClassDesc(calleeIdx);
+                        if (isObfuscatedAppClass(targetCls)) {
+                            List<String> cPts = dex.getMethodParamDescs(calleeIdx);
+                            if (cPts.size() == 1 && "[B".equals(cPts.get(0))
+                                    && targetCls.equals(dex.getMethodReturnDesc(calleeIdx))) {
+                                out.agpsUihhParserClass = descriptorToJavaName(targetCls);
+                                out.agpsUihhParseMethod = dex.getMethodName(calleeIdx);
+                                break;
+                            }
+                        }
+                    }
+                    pc += len;
+                }
             }
         }
     }
@@ -1389,6 +1601,96 @@ public final class NotifyAutoResolver {
                     out.agpsTimeoutMu8Class = foundMu8;
                     return;
                 }
+            }
+        }
+    }
+
+    private static void expandAgpsTransferOu8ByAnchor(DexReader dex, List<DexReader> dexList, ResolvedTargets out) {
+        int agpsUriIdx = dex.findStringIndex("agps://upgrade");
+        if (agpsUriIdx < 0) return;
+        int cProtoIdx = dex.findProtoIndex("V", new String[]{DESC_UUID, "[B"});
+        int jProtoIdx = dex.findProtoIndex("V", new String[0]);
+        if (cProtoIdx < 0 || jProtoIdx < 0) return;
+
+        for (int c = 0; c < dex.classDefsSize; c++) {
+            int base = dex.classDefsOff + c * 32;
+            int clsTypeIdx = dex.readInt(base);
+            String clsDesc = dex.getTypeDesc(clsTypeIdx);
+            if (!isObfuscatedAppClass(clsDesc)) continue;
+            int classDataOff = dex.readInt(base + 24);
+            if (classDataOff == 0) continue;
+
+            List<MethodRef> methods = dex.getDefinedMethodsOfClassData(clsTypeIdx, clsDesc, classDataOff);
+            boolean hasC = false;
+            boolean refsAgpsUri = false;
+            boolean hasKVoid = false;
+            for (MethodRef m : methods) {
+                int pIdx = dex.getMethodProtoIdx(m.methodIdx);
+                if (pIdx == cProtoIdx && "c".equals(m.methodName)) {
+                    hasC = true;
+                }
+                if (pIdx == jProtoIdx && "k".equals(m.methodName)) {
+                    hasKVoid = true;
+                }
+                if (!refsAgpsUri && m.codeOff > 0 && dex.bytecodeReferencesString(m.codeOff, agpsUriIdx)) {
+                    refsAgpsUri = true;
+                }
+            }
+            if (hasC && refsAgpsUri && hasKVoid) {
+                out.agpsTransferOu8Class = descriptorToJavaName(clsDesc);
+                // Extract agpsTimeoutMu8Class (<init>(clsDesc, ...)) and agpsCrcClass (static ([B)I with sibling ([B)J)
+                for (MethodRef m : methods) {
+                    if (m.codeOff <= 0) continue;
+                    int insnsSize = dex.readInt(m.codeOff + 12);
+                    int insnsStart = m.codeOff + 16;
+                    int pc = 0;
+                    while (pc < insnsSize) {
+                        int unit0 = dex.readUShort(insnsStart + (pc << 1));
+                        int op = unit0 & 0xFF;
+                        int len = getInstructionLength(dex, insnsStart, pc, unit0);
+                        if (len <= 0) break;
+                        if (out.agpsTimeoutMu8Class == null && (op == 0x70 || op == 0x76)) {
+                            int mIdx = dex.readUShort(insnsStart + ((pc + 1) << 1));
+                            if ("<init>".equals(dex.getMethodName(mIdx))) {
+                                String targetCls = dex.getMethodClassDesc(mIdx);
+                                List<String> pts = dex.getMethodParamDescs(mIdx);
+                                if (isObfuscatedAppClass(targetCls) && !targetCls.equals(clsDesc)
+                                        && !pts.isEmpty() && clsDesc.equals(pts.get(0))) {
+                                    out.agpsTimeoutMu8Class = descriptorToJavaName(targetCls);
+                                }
+                            }
+                        } else if (out.agpsCrcClass == null && (op == 0x71 || op == 0x77)) {
+                            int mIdx = dex.readUShort(insnsStart + ((pc + 1) << 1));
+                            String targetCls = dex.getMethodClassDesc(mIdx);
+                            if (isObfuscatedAppClass(targetCls)
+                                    && "([B)I".equals(dex.getProtoKey(dex.getMethodProtoIdx(mIdx)))) {
+                                String mName = dex.getMethodName(mIdx);
+                                for (DexReader d2 : dexList) {
+                                    int cIdx = d2.findTypeIndex(targetCls);
+                                    if (cIdx < 0) continue;
+                                    List<MethodRef> ms = d2.getDefinedMethodsOfClass(cIdx);
+                                    if (ms.isEmpty() || ms.size() > 10) continue;
+                                    boolean hasLongCrc = false;
+                                    for (MethodRef mr : ms) {
+                                        if ("([B)J".equals(d2.getProtoKey(d2.getMethodProtoIdx(mr.methodIdx)))) {
+                                            hasLongCrc = true;
+                                            break;
+                                        }
+                                    }
+                                    if (hasLongCrc) {
+                                        out.agpsCrcClass = descriptorToJavaName(targetCls);
+                                        out.agpsCrcMethod = mName;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (out.agpsTimeoutMu8Class != null && out.agpsCrcClass != null) break;
+                        pc += len;
+                    }
+                    if (out.agpsTimeoutMu8Class != null && out.agpsCrcClass != null) break;
+                }
+                return;
             }
         }
     }
