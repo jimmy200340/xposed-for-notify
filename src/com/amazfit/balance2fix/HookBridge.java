@@ -133,6 +133,12 @@ public final class HookBridge {
     }
 
     public static void logInfo(String tag, String msg) {
+        // Runtime payloads include caller IDs, coordinates, watch identifiers and HA URLs.
+        // Keep only installation diagnostics in release builds.
+        if (msg == null || !(msg.startsWith("Hooked ") || msg.startsWith("Initializing ")
+                || msg.startsWith("[VoipGuard][Telecom] Hooked ")
+                || msg.startsWith("[WhoscallBridge][Telecom] Hooked ")
+                || msg.startsWith("All hooks installed") || msg.startsWith("[AutoResolver]"))) return;
         Backend b = sBackend;
         if (b != null) {
             try {
@@ -144,6 +150,11 @@ public final class HookBridge {
     }
 
     public static void logError(String tag, String msg, Throwable tr) {
+        // Exception messages can contain the request URL or a serialized notification.
+        if (tr != null) {
+            msg += " (" + tr.getClass().getSimpleName() + ")";
+            tr = null;
+        }
         Backend b = sBackend;
         if (b != null) {
             try {

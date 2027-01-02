@@ -36,6 +36,10 @@ AppSideService(
             method: 'GET',
             headers
           })
+          if (resp.status < 200 || resp.status >= 300 || !resp.status) {
+            res(null, { ok: false, err: 'HA HTTP ' + resp.status })
+            return
+          }
           const states = typeof resp.body === 'string' ? JSON.parse(resp.body) : resp.body
           if (!Array.isArray(states)) {
             res(null, { ok: false, err: `HA 回應異常 (${resp.status})` })
@@ -56,21 +60,28 @@ AppSideService(
 
         if (req.method === 'HA_TOGGLE_LIGHT') {
           const entityId = req.params && req.params.entity_id
-          if (!entityId) {
+          if (typeof entityId !== 'string' || !entityId.startsWith('light.') || (filterList.length && !filterList.includes(entityId))) {
             res(null, { ok: false, err: '缺少 entity_id' })
             return
           }
+          const target = req.params.target_on
+          const service = typeof target === 'boolean' ? (target ? 'turn_on' : 'turn_off') : 'toggle'
           const resp = await fetch({
-            url: `${url}/api/services/light/toggle`,
+            url: `${url}/api/services/light/${service}`,
             method: 'POST',
             headers,
             body: JSON.stringify({ entity_id: entityId })
           })
+          if (!resp.status || resp.status < 200 || resp.status >= 300) {
+            res(null, { ok: false, err: 'HA HTTP ' + resp.status })
+            return
+          }
           const changed = typeof resp.body === 'string' ? JSON.parse(resp.body) : resp.body
-          let newOn = req.params && typeof req.params.target_on === 'boolean' ? req.params.target_on : true
-          if (Array.isArray(changed)) {
-            const matched = changed.find((c) => c && c.entity_id === entityId)
-            if (matched) newOn = matched.state === 'on'
+          const matched = Array.isArray(changed) && changed.find((c) => c && c.entity_id === entityId)
+          const newOn = matched ? matched.state === 'on' : target
+          if (!Array.isArray(changed) || typeof newOn !== 'boolean') {
+            res(null, { ok: false, err: '無法確認開關狀態' })
+            return
           }
           res(null, { ok: true, id: entityId, on: newOn })
           return

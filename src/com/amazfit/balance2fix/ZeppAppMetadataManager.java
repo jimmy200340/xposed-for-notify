@@ -665,7 +665,7 @@ public final class ZeppAppMetadataManager {
                             + " (api_level=" + ZEPP_API_LEVEL + ") resolved " + foundHere
                             + " apps, remaining=" + remaining.size());
                 } catch (Throwable t) {
-                    HookBridge.logError(TAG, "[AppMeta] Zepp API request failed: " + urlStr, t);
+                    HookBridge.logError(TAG, "[AppMeta] Zepp API request failed", t);
                 } finally {
                     if (conn != null) conn.disconnect();
                 }

@@ -60,7 +60,7 @@ import java.util.function.Consumer;
 public final class VoipTelecomGuard {
 
     private static final String TAG = "Balance2WeatherFix";
-    private static final String PREFS_NAME = "balance2_mod_prefs";
+    private static final String PREFS_NAME = MainActivity.PREFS_NAME;
     private static final String KEY_VOIP_CALL_FIX = "enable_voip_call_fix";
 
     private static final String ACTION_HFP_ACTIVE_DEVICE_CHANGED =
@@ -124,14 +124,19 @@ public final class VoipTelecomGuard {
     private VoipTelecomGuard() {
     }
 
+    static void setEnabled(boolean enabled) {
+        sCachedEnabled = enabled;
+        sLastPrefCheckMs = SystemClock.elapsedRealtime();
+    }
+
     private static boolean isGuardEnabled() {
         long now = SystemClock.elapsedRealtime();
-        if (now - sLastPrefCheckMs > 10_000L) {
+        if (!SwitchReceiver.received && now - sLastPrefCheckMs > 10_000L) {
             sLastPrefCheckMs = now;
             try {
                 SharedPreferences prefs = HookBridge.getModulePreferences(PREFS_NAME);
                 if (prefs != null) {
-                    sCachedEnabled = prefs.getBoolean(KEY_VOIP_CALL_FIX, true);
+                    sCachedEnabled = prefs.getBoolean(KEY_VOIP_CALL_FIX, sCachedEnabled);
                 }
             } catch (Throwable ignored) {
             }
@@ -166,6 +171,7 @@ public final class VoipTelecomGuard {
                                 if (!"com.android.server.telecom".equals(param.args[0])) return;
                                 Object res = param.getResult();
                                 if (res instanceof Context) {
+                                    SwitchReceiver.listen((Context) res);
                                     ClassLoader telecomCl = ((Context) res).getClassLoader();
                                     if (telecomCl != null) {
                                         tryHookTelecom(telecomCl);
@@ -203,6 +209,12 @@ public final class VoipTelecomGuard {
         }
         if (routeCtrlClass != null) {
             hookCallAudioRouteController(routeCtrlClass);
+        }
+        try {
+            Class<?> thread = HookBridge.findClassIfExists("android.app.ActivityThread", cl);
+            if (thread != null) SwitchReceiver.listen((Context) HookBridge.callStaticMethod(thread, "currentApplication"));
+        } catch (Throwable ignored) {
+            // The call hooks also register once a Context becomes available.
         }
         WhoscallCallerIdBridge.initForTelecom(cl);
         return true;
@@ -512,6 +524,14 @@ public final class VoipTelecomGuard {
         HookBridge.logInfo(TAG, "[VoipGuard][App:" + pkg + "] Initializing answer-aware VoIP Bluetooth guard (SDK "
                 + Build.VERSION.SDK_INT + ")");
 
+        try {
+            HookBridge.findAndHookMethod(android.app.Application.class, "attach", Context.class,
+                    new HookBridge.MethodHook() {
+                        @Override protected void afterHookedMethod(MethodHookParam p) {
+                            SwitchReceiver.listen((Context) p.thisObject);
+                        }
+                    });
+        } catch (Throwable ignored) {}
         if (Build.VERSION.SDK_INT >= 34) {
             Api34ClientHooks.install(pkg);
         }
@@ -536,6 +556,7 @@ public final class VoipTelecomGuard {
             }
         }
         if (appCtx == null) return;
+        SwitchReceiver.listen(appCtx);
         if (!sClientHfpReceiverRegistered.compareAndSet(false, true)) return;
 
         try {
@@ -654,6 +675,7 @@ public final class VoipTelecomGuard {
                                 } catch (Throwable ignored) {
                                 }
                                 ensureClientHfpReceiver(pkg, tmCtx);
+                                if (!isGuardEnabled()) return;
 
                                 boolean isOutgoing = false;
                                 if (param.args[0] instanceof CallAttributes) {

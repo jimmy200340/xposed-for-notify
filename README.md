@@ -1,4 +1,4 @@
-# NotifyBalance2Fix (v3.8)
+# NotifyBalance2Fix (v3.10.0)
 
 Dual-API LSPosed / Xposed companion patch module (**libxposed API 101/102** + **legacy Xposed API 82**) for **Notify for Amazfit** (`com.mc.amazfit1`, verified across **v24.0.3 – v24.1.6**, with on-device DEX auto-resolution across R8 obfuscated updates) targeting **Amazfit Balance 2** (`MILI_LYON` / `0x920100`, Zepp OS 6) on **Xiaomi 17 Ultra (`25128PNA1G`, Android 16 / HyperOS)**.
 
@@ -9,13 +9,13 @@ Dual-API LSPosed / Xposed companion patch module (**libxposed API 101/102** + **
 - **Modern libxposed API (`minApiVersion=101`, `targetApiVersion=102`)**: Entry point [`ModernXposedEntry`](src/com/amazfit/balance2fix/ModernXposedEntry.java) registered via `META-INF/xposed/{module.prop,java_init.list,scope.list}`. Strictly isolated with zero references to `de.robv.android.xposed.*` (enforced by automated `dexsql` verification in `build.ps1`).
 - **Legacy Xposed API (`82+`)**: Entry point [`LegacyXposedEntry`](src/com/amazfit/balance2fix/LegacyXposedEntry.java) registered via `assets/xposed_init` and manifest `<meta-data>`.
 - **On-Device DEX Auto-Resolver ([`NotifyAutoResolver`](src/com/amazfit/balance2fix/NotifyAutoResolver.java))**: Pure-Java DEX bytecode scanner (schema `1.8`, **29/29** core targets + dynamic field/method descriptors) that locates obfuscated Weather, AGPS, UIHH validator, BLE MTU, VoIP, Whoscall, and Home Assistant targets directly from Notify's `base.apk` in ~230–300ms on first launch after a Notify update (`0ms` cached on subsequent launches).
-- **Shared Core Modules**: [`HookBridge`](src/com/amazfit/balance2fix/HookBridge.java), [`NotifyWeatherHook`](src/com/amazfit/balance2fix/NotifyWeatherHook.java), [`VoipTelecomGuard`](src/com/amazfit/balance2fix/VoipTelecomGuard.java), [`ZeppAppMetadataManager`](src/com/amazfit/balance2fix/ZeppAppMetadataManager.java), and [`WhoscallCallerIdBridge`](src/com/amazfit/balance2fix/WhoscallCallerIdBridge.java).
+- **Shared Core Modules**: [`HookBridge`](src/com/amazfit/balance2fix/HookBridge.java), [`NotifyWeatherHook`](src/com/amazfit/balance2fix/NotifyWeatherHook.java), [`VoipTelecomGuard`](src/com/amazfit/balance2fix/VoipTelecomGuard.java), [`ZeppAppMetadataManager`](src/com/amazfit/balance2fix/ZeppAppMetadataManager.java), [`ZeppFirmwareChecker`](src/com/amazfit/balance2fix/ZeppFirmwareChecker.java), and [`WhoscallCallerIdBridge`](src/com/amazfit/balance2fix/WhoscallCallerIdBridge.java).
 
 ### Recommended LSPosed Scope
 | Package | Display Name | Purpose |
 | :--- | :--- | :--- |
-| `com.mc.amazfit1` | Notify for Amazfit | Weather v6, 7-day ELPO/EPO AGPS, HyperOS BT Unlock, HA `0xA0` Bridge, `.zpk` DfuV5 Installer, Mini-App Metadata, VoIP BLE fix, Whoscall Notify lookup |
-| `android` | 系統框架 (System Framework) | `system_server` Telecom hooks: dual-layer VoIP Bluetooth routing guard & early `CallerDisplayName` injection |
+| `com.mc.amazfit1` | Notify for Amazfit | Weather v6, 7-day ELPO/EPO AGPS, HyperOS BT Unlock, HA `0xA0` Bridge, `.zpk` DfuV5 Installer, Mini-App Metadata, Official Firmware Update Check, VoIP BLE fix, Whoscall Notify lookup |
+| `system` | 系統框架 (System Framework) | `system_server` Telecom hooks: dual-layer VoIP Bluetooth routing guard & early `CallerDisplayName` injection |
 | `jp.naver.line.android` | LINE (and optional VoIP apps) | Client-side Core-Telecom VoIP audio routing protection |
 | `gogolook.callgogolook2` | Whoscall | Captures offline & real-time cloud Caller ID / spam labels |
 | `com.android.bluetooth` | 藍牙 (System App) | Injects Whoscall Caller ID into Bluetooth HFP `+CLIP` `<alpha>` for Balance 2 incoming call screen & Recent Calls |
@@ -24,7 +24,7 @@ Dual-API LSPosed / Xposed companion patch module (**libxposed API 101/102** + **
 
 ## Companion App UI & Features
 
-The companion app ([`MainActivity`](src/com/amazfit/balance2fix/MainActivity.java)) provides a **4-tab bottom navigation UI** (`總覽`, `AGPS`, `HA`, `小程式`) with **6 feature toggles** plus dedicated AGPS, Home Assistant, and mini-app management panels:
+The companion app ([`MainActivity`](src/com/amazfit/balance2fix/MainActivity.java)) provides a **4-tab bottom navigation UI** (`總覽`, `AGPS`, `HA`, `小程式`) with **7 feature toggles** plus dedicated firmware update, AGPS, Home Assistant, and mini-app management panels:
 
 ### 1. Weather Sync Fix
 - Fixes Weather v6 sync (`Endpoint 14` + `BLE HTTP Proxy`) and blocks stale GNSS cache overwrites on Zepp OS 6, injecting accurate `place` metadata (`locationKey`, city/district, coordinates) into v6 JSON payloads.
@@ -62,7 +62,12 @@ The companion app ([`MainActivity`](src/com/amazfit/balance2fix/MainActivity.jav
 - Bridges **Whoscall** offline database & real-time cloud Caller ID results to Amazfit Balance 2 for **non-contact cellular calls** (never overrides saved phonebook contacts):
   - **Whoscall Hook (`gogolook.callgogolook2`)**: Dynamically hooks Whoscall's `NumberDisplayInfo` builder and `RowInfo$Builder`, formatting clean business names (e.g. `Example Corp`) and localized spam/scam warnings (e.g. `⚠️ Example Promo (推銷)`).
   - **Bluetooth HFP `+CLIP` Injection (`com.android.bluetooth`)**: Hooks `HeadsetService.phoneStateChanged` and `HeadsetNativeInterface.phoneStateChange`. Known contacts and VoIP/non-cellular handles pass through with **0ms delay**; unknown cellular calls briefly defer the initial HFP ring (up to 750ms, typically released in ~40–70ms once Whoscall responds) so the very first HFP `+CLIP` carries the Whoscall name onto Balance 2's native incoming call screen and **Recent Calls** history.
-  - **Telecom & Notify Integration (`android` + `com.mc.amazfit1`)**: Injects `Call.setCallerDisplayName()` in `system_server` (skipping self-managed VoIP calls) and hooks Notify's dynamically auto-resolved caller lookup (`bp0.f -> ap0` in `24.1.6`) for missed-call / BLE alerts.
+  - **Telecom & Notify Integration (`system` + `com.mc.amazfit1`)**: Injects `Call.setCallerDisplayName()` in `system_server` (skipping self-managed VoIP calls) and hooks Notify's dynamically auto-resolved caller lookup (`bp0.f -> ap0` in `24.1.6`) for missed-call / BLE alerts.
+
+### 8. Standalone Official Firmware Update Checker ([`ZeppFirmwareChecker`](src/com/amazfit/balance2fix/ZeppFirmwareChecker.java))
+- Queries Zepp's official `/devices/ALL/hasNewVersion` firmware endpoint directly using live Balance 2 metadata (`firmwareVersion`, `hardwareVersion`, `deviceSource`, `productId`, `productVersion`) read from Notify's `UserPreferences` — **no Zepp App, account login, or `apptoken` required**.
+- Runs automatic background checks every 24 hours (with regional API host fallback) and posts an Android notification (`balance2_fw_update` channel) when a newer official firmware version is published.
+- Shows current vs. latest firmware version, package size, release notes preview, and a manual check button in the `總覽` tab; pairs with Balance 2's built-in watch Wi-Fi OTA update menu to keep firmware updated without Zepp.
 
 ---
 
@@ -73,11 +78,23 @@ The companion app ([`MainActivity`](src/com/amazfit/balance2fix/MainActivity.jav
 - **Android SDK** (`ANDROID_HOME` or `ANDROID_SDK_ROOT` set, with `platforms/android-34` and `build-tools/34.0.0` or newer)
 - No Gradle installation required — `xposed_stubs/` is bundled in this repository and compiled as `compileOnly`.
 
+### Offline regression checks
+
+Run `python tests/check.py` from the project root on Windows with JDK 17, Android SDK platform 34, Python 3, Node.js and Windows PowerShell. The checks use local Android and Notify test doubles, simulated HA responses and temporary build tools. They do not install an APK or connect to a watch. Verify actual LSPosed scope, calls, location updates, Bluetooth transfers and HA commands on paired hardware.
+
 ### Build Command (Windows PowerShell)
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
-Output APK: `NotifyBalance2Fix.apk` (APK Signature Scheme v3; set `$env:NOTIFY_MOD_KEYSTORE` to reuse your existing signing key for seamless `adb install -r`). `build.ps1` automatically runs `dexsql` verification to guarantee zero framework stubs and strict libxposed API 102 isolation.
+The build publishes `NotifyBalance2Fix.apk` after signature validation and the available DEX checks pass. Set `$env:NOTIFY_MOD_KEYSTORE` to the existing signing key for updates. If `dexsql` is unavailable, the build reports that the DEX checks were skipped.
+
+### Upgrading from v3.9
+
+Check that LSPosed shows System Framework (`system`) in the module scope after installation. Reboot once to reload `system_server`. The modern scope uses `system`. The legacy Xposed package callback and Android broadcast targets still use `android`.
+
+### Upgrading from v3.8
+
+Restart the scoped processes after updating. A reboot reloads system hooks. Start Notify, then open the module settings once to move existing HA and Zepp credentials to private preferences and synchronize them with Notify. Update the watch mini-app to HA Lights 1.0.1 separately to pick up the watch UI changes. The current app ID is unchanged.
 
 ### Deploy via ADB
 ```powershell
@@ -91,6 +108,12 @@ adb shell monkey -p com.mc.amazfit1 -c android.intent.category.LAUNCHER 1
 ---
 
 ## Version History
+
+- **v3.10.0**: Added standalone official Balance 2 firmware update checker and 24-hour background reminder ([`ZeppFirmwareChecker`](src/com/amazfit/balance2fix/ZeppFirmwareChecker.java)) without requiring the Zepp App or a Zepp account token, plus an Overview tab firmware status/manual-check card, release notes preview, and `POST_NOTIFICATIONS` alert support.
+- **v3.9.2** restores the Whoscall 8.53 caller display hook, searches one level deeper for renamed builders and retries failed registrations. Startup logs identify registered Whoscall methods without call data.
+
+- **v3.9.1** corrects the modern System Framework scope and logs successful Telecom hook registration without call data.
+- **v3.9** improves VoIP action selection and exact caller matching, isolates weather caches by location, and preserves failure reports. AGPS and mini-app transfers share a reservation. AGPS validates container data and waits for watch confirmation. DfuV5 checks each acknowledged offset. Module commands require a signing permission, reports check their source, and call-related processes receive only the two relevant switches. HA Lights 1.0.1 handles explicit power targets, HTTP errors and concurrent refreshes.
 - **v3.8**: Full compatibility with **Notify `v24.1.2 – v24.1.6`** and expanded **`NotifyAutoResolver` (schema `1.8`, 29/29 targets)**:
   - Bypassed Notify `24.1.2+` UIHH container validator (`e49.b` / `w79.b`) to allow official Zepp ELPO tags (`0x95~0x98`) through Endpoint `0x42`.
   - Dynamic resolution for `BLEManager` Context/MTU (`C`/`B`, `ble.g.y`/`v`/`w`), `B1`/`W0(1, false, true)`, 4-arg Endpoint `0x0A` (`jr7.k`/`lu7.k` + config item enum), merged AGPS timeout `Runnable` (`c52`/`v52`), AGPS progress/completion hooks (`kaa.v`/`l` & `b11`/`z11.g`), `UpdateFirmwareActivity` `ProgressDialog`, `WeatherActivity` manual update (`q0`), `ZeppOsAppsStoreActivity` (`m0`), `WhoscallBridge` (`po0`/`bp0`), and VoIP (`model.d.u6` + callers, `NotificationService50` `d1`/`v0`/`w0`, `nl9.g`/`c`).

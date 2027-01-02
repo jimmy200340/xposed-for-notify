@@ -142,7 +142,9 @@ Write-Host "=== 5. Dexing module classes with D8 ==="
 $modJar = "$projDir\build_out\module_classes.jar"
 $xposedJar = "$projDir\build_out\xposed_api.jar"
 & $jarExe cf $modJar -C $classesDir .
+if ($LASTEXITCODE -ne 0) { throw "jar failed with exit code $LASTEXITCODE" }
 & $jarExe cf $xposedJar -C $xposedApiDir .
+if ($LASTEXITCODE -ne 0) { throw "jar failed with exit code $LASTEXITCODE" }
 & $d8 --min-api 28 --output $dexDir --lib $androidJar --classpath $xposedJar $modJar
 if ($LASTEXITCODE -ne 0) { throw "Dexing module classes failed with exit code $LASTEXITCODE" }
 
@@ -173,32 +175,41 @@ Write-Host "=== 7. Zipaligning APK ==="
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed with exit code $LASTEXITCODE" }
 
 Write-Host "=== 8. Signing APK ==="
-$finalApk = "$projDir\NotifyBalance2Fix.apk"
-if (Test-Path $finalApk) {
-    Remove-Item -Force $finalApk
-}
+# Only replace the last known good APK after all enabled checks pass.
+$finalApk = "$apkDir\signed.apk"
 & $apksigner sign --ks $keystore --ks-pass "pass:android" --ks-key-alias "debug" --out $finalApk "$apkDir\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed with exit code $LASTEXITCODE" }
 
 Write-Host "=== 9. Verifying signed APK ==="
 & $apksigner verify -v $finalApk
+if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed with exit code $LASTEXITCODE" }
 
 if ($dexsql -and (Test-Path $dexsql)) {
     Write-Host "=== 10. Verifying with dexsql: Ensure NO framework stub classes in APK ==="
     $stubCheck = & $dexsql query --input $finalApk --sql "SELECT descriptor FROM classes WHERE descriptor LIKE 'Lde/robv/android/xposed/%' OR descriptor LIKE 'Lio/github/libxposed/%';"
+    if ($LASTEXITCODE -ne 0) { throw "dexsql failed with exit code $LASTEXITCODE" }
     Write-Host $stubCheck
     if ($stubCheck -match "Lde/robv/android/xposed/|Lio/github/libxposed/") {
         throw "CRITICAL ERROR: Framework stub classes found inside classes.dex!"
     }
     Write-Host "=== 11. Verifying API 102 isolation: Ensure NO legacy Xposed calls outside LegacyXposedEntry ==="
     $isoCheck = & $dexsql query --input $finalApk --sql "SELECT DISTINCT method_class, callee_class FROM method_calls WHERE callee_class LIKE 'Lde/robv/android/xposed/%' AND method_class NOT LIKE 'Lcom/amazfit/balance2fix/LegacyXposedEntry%';"
+    if ($LASTEXITCODE -ne 0) { throw "dexsql failed with exit code $LASTEXITCODE" }
     Write-Host $isoCheck
     if ($isoCheck -match "Lde/robv/android/xposed/") {
         throw "CRITICAL ERROR: Legacy de.robv.android.xposed.* call detected outside LegacyXposedEntry!"
     }
     Write-Host "=== 12. Verifying no reflection strings to de.robv.android.xposed in core ==="
     $strCheck = & $dexsql query --input $finalApk --sql "SELECT value FROM strings WHERE value LIKE '%de.robv.android.xposed%';"
+    if ($LASTEXITCODE -ne 0) { throw "dexsql failed with exit code $LASTEXITCODE" }
     Write-Host $strCheck
+    if ($strCheck -match "de\.robv\.android\.xposed") {
+        throw "Unexpected legacy Xposed reflection string in module."
+    }
+} else {
+    Write-Warning "dexsql unavailable. DEX isolation checks skipped."
 }
 
-Write-Host "BUILD SUCCESS: $finalApk"
+$publishedApk = Join-Path $projDir "NotifyBalance2Fix.apk"
+Move-Item -LiteralPath $finalApk -Destination $publishedApk -Force
+Write-Host "BUILD SUCCESS: $publishedApk"

@@ -301,7 +301,7 @@ Page(
     },
 
     fetchLights() {
-      if (this.state.loading) return
+      if (this.state.loading || this.state.busyId) return
       this.state.loading = true
       this.setStatus('正在讀取 HA 電燈...', 0x38bdf8)
 
@@ -334,7 +334,7 @@ Page(
     },
 
     toggleLight(item) {
-      if (!item || !item.id || this.state.busyId) return
+      if (!item || !item.id || this.state.loading || this.state.busyId) return
       this.vibrateShort()
       this.state.busyId = item.id
       this.updateCardVisual(item.id, !!item.on, true)

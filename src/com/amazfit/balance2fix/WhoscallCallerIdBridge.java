@@ -19,6 +19,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -29,10 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Dual-process Whoscall -> Notify for Amazfit Caller ID Bridge.
  *
  * 1. Inside Whoscall ({@code gogolook.callgogolook2}):
- *    - Hooks Whoscall's NumberDisplayInfo builder ({@code Li5a.a} discovered dynamically from
- *      {@code CallDialogService} / {@code UtilsTelephony$a}) and unobfuscated
- *      {@code gogolook.callgogolook2.gson.NumberInfo} constructors to capture BOTH offline DB
- *      and real-time cloud Caller ID results (name, spam/scam category, warning flag).
+ *    - Hooks NumberDisplayInfo and RowInfo builders for caller names and spam labels.
+ *      Falls back to discovering renamed display builders from CallDialogService.
  *    - Broadcasts {@link #ACTION_WHOSCALL_CALLER_ID} directly to Notify ({@code com.mc.amazfit1})
  *      and the module UI ({@code com.amazfit.balance2fix}).
  *
@@ -48,7 +47,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class WhoscallCallerIdBridge {
 
     private static final String TAG = "Balance2WeatherFix";
-    private static final String PREFS_NAME = "balance2_mod_prefs";
+    private static final String PREFS_NAME = MainActivity.PREFS_NAME;
     private static final String KEY_WHOSCALL_BRIDGE = "enable_whoscall_bridge";
     public static final String WHOSCALL_PACKAGE = "gogolook.callgogolook2";
     public static final String BLUETOOTH_PACKAGE = "com.android.bluetooth";
@@ -79,7 +78,6 @@ public final class WhoscallCallerIdBridge {
     private static final AtomicBoolean sNotifyReceiverRegistered = new AtomicBoolean(false);
     private static final Object sWaitLock = new Object();
     private static final Map<String, CallerIdEntry> sCallerCache = new ConcurrentHashMap<>();
-    private static volatile CallerIdEntry sLatestEntry = null;
 
     // Telecom (system_server) state
     private static final AtomicBoolean sTelecomHooked = new AtomicBoolean(false);
@@ -170,26 +168,26 @@ public final class WhoscallCallerIdBridge {
 
     public static void setEnabled(boolean enabled) {
         sEnabled = enabled;
+        if (!enabled) {
+            sCallerCache.clear();
+            synchronized (sWaitLock) { sWaitLock.notifyAll(); }
+        }
         sLastPrefCheckMs = SystemClock.elapsedRealtime();
     }
 
     public static boolean isEnabled() {
         long now = SystemClock.elapsedRealtime();
-        if (now - sLastPrefCheckMs > 10_000L) {
+        if (!SwitchReceiver.received && now - sLastPrefCheckMs > 10_000L) {
             sLastPrefCheckMs = now;
             try {
                 SharedPreferences prefs = HookBridge.getModulePreferences(PREFS_NAME);
                 if (prefs != null) {
-                    sEnabled = prefs.getBoolean(KEY_WHOSCALL_BRIDGE, true);
+                    sEnabled = prefs.getBoolean(KEY_WHOSCALL_BRIDGE, sEnabled);
                 }
             } catch (Throwable ignored) {
             }
         }
         return sEnabled;
-    }
-
-    public static CallerIdEntry getLatestEntry() {
-        return sLatestEntry;
     }
 
     // =========================================================================
@@ -219,6 +217,7 @@ public final class WhoscallCallerIdBridge {
                         Context appCtx = ((Context) param.thisObject).getApplicationContext();
                         if (appCtx != null) {
                             sWhoscallContext = appCtx;
+                            SwitchReceiver.listen(appCtx);
                         }
                     }
                 }
@@ -246,7 +245,7 @@ public final class WhoscallCallerIdBridge {
                     }
                 }
             });
-            HookBridge.logInfo(TAG, "[WhoscallBridge] Hooked WCCallScreeningService.onScreenCall");
+            HookBridge.logInfo(TAG, "Hooked Whoscall WCCallScreeningService.onScreenCall");
         } catch (Throwable t) {
             HookBridge.logError(TAG, "[WhoscallBridge] hookWhoscallCallScreeningService failed", t);
         }
@@ -276,7 +275,7 @@ public final class WhoscallCallerIdBridge {
                             }
                         }
                     });
-                    HookBridge.logInfo(TAG, "[WhoscallBridge] Hooked RowInfo$Builder." + m.getName() + "()");
+                    HookBridge.logInfo(TAG, "Hooked Whoscall RowInfo$Builder." + m.getName() + "()");
                     break;
                 }
             }
@@ -340,16 +339,16 @@ public final class WhoscallCallerIdBridge {
     }
 
     /**
-     * Direct hook for Whoscall v8.49's NumberDisplayInfo builder ({@code i5a.a(m5a, w1e, UtilsTelephony$a, boolean)}),
-     * verified strictly by parameter signature so it safely no-ops if renamed in future versions.
+     * Probe known builder names at startup so the first call can be handled before the
+     * dialog service returns. Always check the signature, as names get reused across releases.
      */
     private static void hookWhoscallDisplayBuilderDirect(final ClassLoader cl) {
         try {
             Class<?> telEnumCls = HookBridge.findClassIfExists("gogolook.callgogolook2.util.UtilsTelephony$a", cl);
             if (telEnumCls == null) return;
-            Class<?> i5aCls = HookBridge.findClassIfExists("i5a", cl);
-            if (i5aCls != null) {
-                tryHookDisplayBuilderClass(i5aCls, telEnumCls);
+            for (String name : new String[]{"u9a", "i5a"}) { // 8.53, 8.49
+                Class<?> candidate = HookBridge.findClassIfExists(name, cl);
+                if (candidate != null && tryHookDisplayBuilderClass(candidate, telEnumCls)) return;
             }
         } catch (Throwable t) {
             HookBridge.logError(TAG, "[WhoscallBridge] hookWhoscallDisplayBuilderDirect failed", t);
@@ -359,7 +358,7 @@ public final class WhoscallCallerIdBridge {
     /**
      * Unobfuscated Anchor #2: {@code CallDialogService.onStartCommand}.
      * Dynamically walks the live CallDialog controller object graph to discover & hook the
-     * NumberDisplayInfo builder even if future Whoscall updates rename {@code i5a}/{@code g5a}.
+     * NumberDisplayInfo builder even if future Whoscall updates rename the builder.
      */
     private static void hookWhoscallCallDialogService(final ClassLoader cl) {
         try {
@@ -382,23 +381,29 @@ public final class WhoscallCallerIdBridge {
                             }
                         }
                     });
-            HookBridge.logInfo(TAG, "[WhoscallBridge] Hooked CallDialogService.onStartCommand");
+            HookBridge.logInfo(TAG, "Hooked Whoscall CallDialogService.onStartCommand");
         } catch (Throwable t) {
             HookBridge.logError(TAG, "[WhoscallBridge] hookWhoscallCallDialogService failed", t);
         }
     }
 
     private static void discoverAndHookDisplayBuilderFromService(Object service, Class<?> telEnumCls) {
-        // Walk up to depth 3: CallDialogService -> ne1 -> ln1 -> ux1 (extends i5a)
+        // 8.53: CallDialogService -> ge1 -> bn1 -> mx1 (extends fm1 -> u9a)
         List<Object> frontier = new ArrayList<>();
+        // The service itself is depth zero. Inspect the third hop without expanding it.
+        IdentityHashMap<Object, Boolean> seen = new IdentityHashMap<>();
+        final int maxDepth = 3;
+        final int maxObjects = 256;
         frontier.add(service);
-        for (int depth = 0; depth < 3 && !sDisplayBuilderHooked.get(); depth++) {
+        seen.put(service, Boolean.TRUE);
+        for (int depth = 0; depth <= maxDepth && !frontier.isEmpty() && !sDisplayBuilderHooked.get(); depth++) {
             List<Object> next = new ArrayList<>();
             for (Object cur : frontier) {
                 if (cur == null) continue;
                 Class<?> c = cur.getClass();
+                if (tryHookDisplayBuilderClass(c, telEnumCls)) return;
+                if (depth == maxDepth || seen.size() >= maxObjects) continue;
                 while (c != null && c != Object.class) {
-                    if (tryHookDisplayBuilderClass(c, telEnumCls)) return;
                     for (Field f : c.getDeclaredFields()) {
                         if (Modifier.isStatic(f.getModifiers())) continue;
                         Class<?> ft = f.getType();
@@ -407,7 +412,9 @@ public final class WhoscallCallerIdBridge {
                         try {
                             f.setAccessible(true);
                             Object child = f.get(cur);
-                            if (child != null) next.add(child);
+                            if (child != null && seen.size() < maxObjects && seen.put(child, Boolean.TRUE) == null) {
+                                next.add(child);
+                            }
                         } catch (Throwable ignored) {
                         }
                     }
@@ -428,23 +435,29 @@ public final class WhoscallCallerIdBridge {
                     Class<?> ret = m.getReturnType();
                     if (ret != void.class && !ret.isPrimitive() && hasSpannableField(ret)) {
                         if (!sDisplayBuilderHooked.compareAndSet(false, true)) return true;
-                        HookBridge.hookMethod(m, new HookBridge.MethodHook() {
-                            @Override
-                            protected void afterHookedMethod(MethodHookParam param) {
-                                try {
-                                    Object displayInfo = param.getResult();
-                                    Object rawM5a = (param.args != null && param.args.length >= 1) ? param.args[0] : null;
-                                    boolean isIncoming = (param.args != null && param.args.length >= 4 && param.args[3] instanceof Boolean)
-                                            ? (Boolean) param.args[3]
-                                            : true;
-                                    if (!isIncoming) return;
-                                    extractAndBroadcastFromDisplayInfo(displayInfo, rawM5a);
-                                } catch (Throwable t) {
-                                    HookBridge.logError(TAG, "[WhoscallBridge] DisplayBuilder hook error", t);
+                        try {
+                            HookBridge.hookMethod(m, new HookBridge.MethodHook() {
+                                @Override
+                                protected void afterHookedMethod(MethodHookParam param) {
+                                    try {
+                                        Object displayInfo = param.getResult();
+                                        Object rawM5a = (param.args != null && param.args.length >= 1) ? param.args[0] : null;
+                                        boolean isIncoming = (param.args != null && param.args.length >= 4 && param.args[3] instanceof Boolean)
+                                                ? (Boolean) param.args[3]
+                                                : true;
+                                        if (!isIncoming) return;
+                                        extractAndBroadcastFromDisplayInfo(displayInfo, rawM5a);
+                                    } catch (Throwable t) {
+                                        HookBridge.logError(TAG, "[WhoscallBridge] DisplayBuilder hook error", t);
+                                    }
                                 }
-                            }
-                        });
-                        HookBridge.logInfo(TAG, "[WhoscallBridge] Dynamically hooked NumberDisplayInfo builder: "
+                            });
+                        } catch (Throwable error) {
+                            sDisplayBuilderHooked.set(false);
+                            HookBridge.logError(TAG, "[WhoscallBridge] DisplayBuilder registration failed", error);
+                            return false;
+                        }
+                        HookBridge.logInfo(TAG, "Hooked Whoscall NumberDisplayInfo builder "
                                 + c.getName() + "." + m.getName() + "(...) -> " + ret.getName());
                         return true;
                     }
@@ -750,6 +763,7 @@ public final class WhoscallCallerIdBridge {
     private static void sendCallerIdBroadcast(
             String phone, String e164, String label, String name, String spam,
             String typeName, boolean isSpam, String source) {
+        if (!isEnabled()) return;
         String key = normalizeLookupKey(phone, e164) + "|" + label;
         long now = System.currentTimeMillis();
         if (key.equals(sLastSentKey) && (now - sLastSentMs) < 3000L) {
@@ -784,7 +798,7 @@ public final class WhoscallCallerIdBridge {
                 i.putExtra("is_spam", isSpam);
                 i.putExtra("source", source);
                 i.putExtra("ts", now);
-                ctx.sendBroadcast(i);
+                BridgeIpc.sendReport(ctx, i);
             } catch (Throwable ignored) {
             }
         }
@@ -817,16 +831,9 @@ public final class WhoscallCallerIdBridge {
             BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
-                    if (intent == null || !ACTION_WHOSCALL_CALLER_ID.equals(intent.getAction())) return;
-                    String phone = intent.getStringExtra("phone");
-                    String e164 = intent.getStringExtra("e164");
-                    String label = intent.getStringExtra("label");
-                    String type = intent.getStringExtra("type");
-                    boolean isSpam = intent.getBooleanExtra("is_spam", false);
-                    long ts = intent.getLongExtra("ts", System.currentTimeMillis());
-
-                    if (label == null || label.trim().isEmpty()) return;
-                    CallerIdEntry entry = new CallerIdEntry(phone, e164, label.trim(), type, isSpam, ts);
+                    if (!BridgeIpc.trustedReport(this, true) || !isEnabled()) return;
+                    CallerIdEntry entry = parseEntryFromIntent(intent);
+                    if (entry == null) return;
                     putCallerEntry(entry);
 
                     HookBridge.logInfo(TAG, "[WhoscallBridge] RX in Notify: phone=" + entry.phone
@@ -837,11 +844,7 @@ public final class WhoscallCallerIdBridge {
                 }
             };
             IntentFilter filter = new IntentFilter(ACTION_WHOSCALL_CALLER_ID);
-            if (Build.VERSION.SDK_INT >= 33) {
-                ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                ctx.registerReceiver(receiver, filter);
-            }
+            BridgeIpc.registerReports(ctx, receiver, filter);
             HookBridge.logInfo(TAG, "[WhoscallBridge] Registered Notify receiver for Whoscall Caller ID");
         } catch (Throwable t) {
             HookBridge.logError(TAG, "[WhoscallBridge] registerNotifyReceiver failed", t);
@@ -941,7 +944,6 @@ public final class WhoscallCallerIdBridge {
     }
 
     private static void putCallerEntry(CallerIdEntry entry) {
-        sLatestEntry = entry;
         long now = System.currentTimeMillis();
         // Prune stale entries lightly
         if (sCallerCache.size() > 64) {
@@ -981,7 +983,7 @@ public final class WhoscallCallerIdBridge {
         long deadline = now + timeoutMs;
         synchronized (sWaitLock) {
             while (System.currentTimeMillis() < deadline) {
-                if (signal != null && signal.isCanceled()) {
+                if (!sEnabled || (signal != null && signal.isCanceled())) {
                     return null;
                 }
                 hit = lookupCachedCaller(phone, System.currentTimeMillis());
@@ -999,50 +1001,32 @@ public final class WhoscallCallerIdBridge {
         hit = lookupCachedCaller(phone, System.currentTimeMillis());
         if (hit != null) return hit;
 
-        // Soft fallback: if Whoscall just broadcast a result within the last 3.5s for a fresh call
-        // whose formatting differed unexpectedly (e.g. short code / international prefix), use it if digits overlap
-        CallerIdEntry latest = sLatestEntry;
-        if (latest != null && (System.currentTimeMillis() - latest.timestampMs) <= 3500L) {
-            String reqDigits = digitsOnly(phone);
-            String latDigits = digitsOnly(!latest.phone.isEmpty() ? latest.phone : latest.e164);
-            if (reqDigits.length() >= 6 && latDigits.length() >= 6) {
-                String rTail = reqDigits.substring(Math.max(0, reqDigits.length() - 6));
-                String lTail = latDigits.substring(Math.max(0, latDigits.length() - 6));
-                if (rTail.equals(lTail)) {
-                    return latest;
-                }
-            }
-        }
         return null;
     }
 
     private static List<String> buildMatchKeys(String phone, String e164) {
-        List<String> keys = new ArrayList<>(6);
-        addDigitsKeys(keys, phone);
-        addDigitsKeys(keys, e164);
+        List<String> keys = new ArrayList<>(2);
+        String local = canonicalNumber(phone);
+        String international = canonicalNumber(e164);
+        if (!local.isEmpty()) keys.add(local);
+        if (!international.isEmpty() && !keys.contains(international)) keys.add(international);
         return keys;
     }
 
-    private static void addDigitsKeys(List<String> out, String raw) {
-        String d = digitsOnly(raw);
-        if (d.isEmpty()) return;
-        if (!out.contains(d)) out.add(d);
-        // Taiwan / international normalization: last 9 digits (09xxxxxxxx -> 9xxxxxxxx) & last 8 digits
-        if (d.length() >= 9) {
-            String t9 = "t9:" + d.substring(d.length() - 9);
-            if (!out.contains(t9)) out.add(t9);
+    // Preserve country and area codes. Only translate known Taiwan dialing prefixes.
+    private static String canonicalNumber(String raw) {
+        if (raw == null || !raw.matches("[+0-9 ()-]+")) return "";
+        String digits = digitsOnly(raw);
+        if (digits.startsWith("00")) digits = digits.substring(2);
+        else if (!raw.trim().startsWith("+") && digits.matches("0[1-9][0-9]{7,8}")) {
+            digits = "886" + digits.substring(1);
         }
-        if (d.length() >= 8) {
-            String t8 = "t8:" + d.substring(d.length() - 8);
-            if (!out.contains(t8)) out.add(t8);
-        }
+        return digits;
     }
 
     private static String normalizeLookupKey(String phone, String e164) {
-        String d = digitsOnly(e164);
-        if (d.isEmpty()) d = digitsOnly(phone);
-        if (d.length() >= 9) return d.substring(d.length() - 9);
-        return d;
+        String key = canonicalNumber(e164);
+        return key.isEmpty() ? canonicalNumber(phone) : key;
     }
 
     private static String digitsOnly(String s) {
@@ -1088,11 +1072,6 @@ public final class WhoscallCallerIdBridge {
         for (String ka : keysA) {
             if (keysB.contains(ka)) return true;
         }
-        String dA = digitsOnly(phoneA);
-        String dB = digitsOnly(phoneB != null && !phoneB.isEmpty() ? phoneB : e164B);
-        if (dA.length() >= 6 && dB.length() >= 6) {
-            return dA.substring(dA.length() - 6).equals(dB.substring(dB.length() - 6));
-        }
         return false;
     }
 
@@ -1104,7 +1083,8 @@ public final class WhoscallCallerIdBridge {
         String type = intent.getStringExtra("type");
         boolean isSpam = intent.getBooleanExtra("is_spam", false);
         long ts = intent.getLongExtra("ts", System.currentTimeMillis());
-        if (label == null || label.trim().isEmpty()) return null;
+        long now = System.currentTimeMillis();
+        if (ts > now + 5000 || ts < now - CACHE_TTL_MS || label == null || label.trim().isEmpty()) return null;
         return new CallerIdEntry(phone, e164, label.trim(), type, isSpam, ts);
     }
 
@@ -1185,9 +1165,11 @@ public final class WhoscallCallerIdBridge {
         if (!sTelecomReceiverRegistered.compareAndSet(false, true)) return;
         try {
             Context ctx = (Context) ctxObj;
+            SwitchReceiver.listen(ctx);
             BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
+                    if (!BridgeIpc.trustedReport(this, true) || !isEnabled()) return;
                     CallerIdEntry entry = parseEntryFromIntent(intent);
                     if (entry == null) return;
                     putCallerEntry(entry);
@@ -1223,11 +1205,7 @@ public final class WhoscallCallerIdBridge {
                 }
             };
             IntentFilter filter = new IntentFilter(ACTION_WHOSCALL_CALLER_ID);
-            if (Build.VERSION.SDK_INT >= 33) {
-                ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                ctx.registerReceiver(receiver, filter);
-            }
+            BridgeIpc.registerReports(ctx, receiver, filter);
             HookBridge.logInfo(TAG, "[WhoscallBridge][Telecom] Registered system_server receiver for Whoscall Caller ID");
         } catch (Throwable t) {
             HookBridge.logError(TAG, "[WhoscallBridge][Telecom] registerReceiver failed", t);
@@ -1518,11 +1496,13 @@ public final class WhoscallCallerIdBridge {
         if (serviceCtx == null || sBtReceiverRegistered.get()) return;
         Context appCtx = serviceCtx.getApplicationContext();
         if (appCtx == null) appCtx = serviceCtx;
+        SwitchReceiver.listen(appCtx);
         if (!sBtReceiverRegistered.compareAndSet(false, true)) return;
         try {
             BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
+                    if (!BridgeIpc.trustedReport(this, true) || !isEnabled()) return;
                     final CallerIdEntry entry = parseEntryFromIntent(intent);
                     if (entry == null) return;
                     putCallerEntry(entry);
@@ -1583,11 +1563,7 @@ public final class WhoscallCallerIdBridge {
                 }
             };
             IntentFilter filter = new IntentFilter(ACTION_WHOSCALL_CALLER_ID);
-            if (Build.VERSION.SDK_INT >= 33) {
-                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                appCtx.registerReceiver(receiver, filter);
-            }
+            BridgeIpc.registerReports(appCtx, receiver, filter);
             HookBridge.logInfo(TAG, "[WhoscallBridge][BT] Registered Bluetooth receiver for Whoscall Caller ID");
         } catch (Throwable t) {
             HookBridge.logError(TAG, "[WhoscallBridge][BT] registerReceiver failed", t);

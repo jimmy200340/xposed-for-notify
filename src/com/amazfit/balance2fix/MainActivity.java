@@ -49,6 +49,19 @@ public class MainActivity extends Activity {
     public static final String KEY_VOIP_CALL_FIX = "enable_voip_call_fix";
     public static final String KEY_HA_BRIDGE_FIX = "enable_ha_bridge";
     public static final String KEY_WHOSCALL_BRIDGE = "enable_whoscall_bridge";
+    public static final String KEY_FW_UPDATE_CHECK = "enable_fw_update_check";
+    public static final String KEY_WATCH_FW_VERSION = "watch_fw_version";
+    public static final String KEY_WATCH_HW_VERSION = "watch_hw_version";
+    public static final String KEY_WATCH_DEVICE_SOURCE = "watch_device_source";
+    public static final String KEY_WATCH_PRODUCT_ID = "watch_product_id";
+    public static final String KEY_WATCH_PRODUCT_VERSION = "watch_product_version";
+    public static final String KEY_FW_LAST_CHECK_MS = "fw_last_check_ms";
+    public static final String KEY_FW_LATEST_VERSION = "fw_latest_version";
+    public static final String KEY_FW_HAS_UPDATE = "fw_has_update";
+    public static final String KEY_FW_CHANGELOG = "fw_changelog";
+    public static final String KEY_FW_TOTAL_BYTES = "fw_total_bytes";
+    public static final String KEY_FW_CHECKED_FOR_VER = "fw_checked_for_ver";
+    public static final String KEY_FW_FILE_NAME = "fw_file_name";
     public static final String KEY_HA_URL = "ha_url";
     public static final String KEY_HA_TOKEN = "ha_token";
     public static final String KEY_HA_FILTER = "ha_light_filter";
@@ -76,6 +89,10 @@ public class MainActivity extends Activity {
     private Switch swVoipCall;
     private Switch swHaBridge;
     private Switch swWhoscall;
+    private Switch swFwUpdateCheck;
+    private TextView tvFwWatchInfo;
+    private TextView tvFwCheckStatus;
+    private TextView tvFwChangeLog;
     private TextView tvWhoscallLast;
     private EditText etHaUrl;
     private EditText etHaToken;
@@ -105,6 +122,7 @@ public class MainActivity extends Activity {
         public void onReceive(Context context, Intent intent) {
             if (intent == null) return;
             String action = intent.getAction();
+            if (!BridgeIpc.trustedReport(this, WhoscallCallerIdBridge.ACTION_WHOSCALL_CALLER_ID.equals(action))) return;
             if (ACTION_STATUS_REPORT.equals(action)) {
                 long lastUpdate = intent.getLongExtra(KEY_AGPS_LAST_UPDATE, 0L);
                 long expire = intent.getLongExtra(KEY_AGPS_EXPIRE, 0L);
@@ -114,9 +132,32 @@ public class MainActivity extends Activity {
                 SharedPreferences prefs = getSafePrefs();
                 SharedPreferences.Editor ed = prefs.edit();
                 if (lastUpdate > 0L) ed.putLong(KEY_AGPS_LAST_UPDATE, lastUpdate);
-                if (expire > 0L) ed.putLong(KEY_AGPS_EXPIRE, expire);
+                if (lastUpdate > 0L || expire > 0L) ed.putLong(KEY_AGPS_EXPIRE, expire);
+                String watchFw = intent.getStringExtra(KEY_WATCH_FW_VERSION);
+                if (watchFw != null && !watchFw.isEmpty()) ed.putString(KEY_WATCH_FW_VERSION, watchFw);
+                String watchHw = intent.getStringExtra(KEY_WATCH_HW_VERSION);
+                if (watchHw != null && !watchHw.isEmpty()) ed.putString(KEY_WATCH_HW_VERSION, watchHw);
+                int watchSrc = intent.getIntExtra(KEY_WATCH_DEVICE_SOURCE, 0);
+                if (watchSrc > 0) ed.putInt(KEY_WATCH_DEVICE_SOURCE, watchSrc);
+                int watchPid = intent.getIntExtra(KEY_WATCH_PRODUCT_ID, 0);
+                if (watchPid > 0) ed.putInt(KEY_WATCH_PRODUCT_ID, watchPid);
+                int watchPver = intent.getIntExtra(KEY_WATCH_PRODUCT_VERSION, 0);
+                if (watchPver > 0) ed.putInt(KEY_WATCH_PRODUCT_VERSION, watchPver);
+                long fwCheckMs = intent.getLongExtra(KEY_FW_LAST_CHECK_MS, 0L);
+                if (fwCheckMs > prefs.getLong(KEY_FW_LAST_CHECK_MS, 0L)) {
+                    ed.putLong(KEY_FW_LAST_CHECK_MS, fwCheckMs);
+                    String latestVer = intent.getStringExtra(KEY_FW_LATEST_VERSION);
+                    ed.putString(KEY_FW_LATEST_VERSION, latestVer != null ? latestVer : "");
+                    ed.putBoolean(KEY_FW_HAS_UPDATE, intent.getBooleanExtra(KEY_FW_HAS_UPDATE, false));
+                    String cl = intent.getStringExtra(KEY_FW_CHANGELOG);
+                    ed.putString(KEY_FW_CHANGELOG, cl != null ? cl : "");
+                    ed.putLong(KEY_FW_TOTAL_BYTES, intent.getLongExtra(KEY_FW_TOTAL_BYTES, 0L));
+                    String chkVer = intent.getStringExtra(KEY_FW_CHECKED_FOR_VER);
+                    ed.putString(KEY_FW_CHECKED_FOR_VER, chkVer != null ? chkVer : "");
+                    String fn = intent.getStringExtra(KEY_FW_FILE_NAME);
+                    ed.putString(KEY_FW_FILE_NAME, fn != null ? fn : "");
+                }
                 ed.apply();
-                makePrefsWorldReadable();
 
                 if (hookActive && tvHookStatus != null) {
                     String notifyVer = intent.getStringExtra("notify_version");
@@ -135,6 +176,7 @@ public class MainActivity extends Activity {
                     tvAgpsProgress.setText(progressMsg);
                 }
                 refreshAgpsTimestampsUI();
+                refreshFirmwareCardUI();
             } else if (ACTION_ZPK_INSTALL_PROGRESS.equals(action)) {
                 String zpkMsg = intent.getStringExtra("msg");
                 boolean done = intent.getBooleanExtra("done", false);
@@ -159,8 +201,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        migratePrivateSettings();
         if (savedInstanceState != null) {
             currentTabIndex = savedInstanceState.getInt(KEY_LAST_TAB, 0);
+        } else if (getIntent() != null && getIntent().hasExtra("open_tab")) {
+            currentTabIndex = getIntent().getIntExtra("open_tab", 0);
         } else {
             currentTabIndex = getSafePrefs().getInt(KEY_LAST_TAB, 0);
         }
@@ -185,13 +230,153 @@ public class MainActivity extends Activity {
         filter.addAction(ACTION_STATUS_REPORT);
         filter.addAction(ACTION_ZPK_INSTALL_PROGRESS);
         filter.addAction(WhoscallCallerIdBridge.ACTION_WHOSCALL_CALLER_ID);
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(statusReceiver, filter, Context.RECEIVER_EXPORTED);
-        } else {
-            registerReceiver(statusReceiver, filter);
-        }
+        BridgeIpc.registerReports(this, statusReceiver, filter);
         refreshAgpsTimestampsUI();
+        refreshFirmwareCardUI();
         requestStatusFromNotify();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.hasExtra("open_tab")) {
+            selectTab(intent.getIntExtra("open_tab", 0), false);
+        }
+    }
+
+    private void refreshFirmwareCardUI() {
+        if (tvFwWatchInfo == null || tvFwCheckStatus == null) return;
+        SharedPreferences prefs = getSafePrefs();
+        String watchFw = ZeppFirmwareChecker.stripLeadingV(prefs.getString(KEY_WATCH_FW_VERSION, ""));
+        int devSrc = prefs.getInt(KEY_WATCH_DEVICE_SOURCE, 0);
+        int effSrc = ZeppFirmwareChecker.resolveDeviceSource(
+                devSrc,
+                prefs.getInt(KEY_WATCH_PRODUCT_ID, 0),
+                prefs.getInt(KEY_WATCH_PRODUCT_VERSION, 0));
+
+        if (!watchFw.isEmpty()) {
+            tvFwWatchInfo.setText("目前手錶韌體：v" + watchFw + "  (deviceSource=" + effSrc + ")");
+        } else {
+            tvFwWatchInfo.setText("目前手錶韌體：等待 Notify 回報（預設 Balance 2 deviceSource=" + effSrc + "）");
+        }
+
+        long lastCheckMs = prefs.getLong(KEY_FW_LAST_CHECK_MS, 0L);
+        String latestVer = prefs.getString(KEY_FW_LATEST_VERSION, "");
+        boolean hasUpdate = prefs.getBoolean(KEY_FW_HAS_UPDATE, false);
+        String changeLog = prefs.getString(KEY_FW_CHANGELOG, "");
+        long totalBytes = prefs.getLong(KEY_FW_TOTAL_BYTES, 0L);
+        String fileName = prefs.getString(KEY_FW_FILE_NAME, "");
+
+        // If the watch has already updated to >= latestVer since the last check, clear the stale update flag.
+        if (hasUpdate && !watchFw.isEmpty() && !latestVer.isEmpty()
+                && ZeppFirmwareChecker.compareVersions(latestVer, watchFw) <= 0) {
+            hasUpdate = false;
+        }
+
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
+        String timePart = lastCheckMs > 0L ? (" · 上次檢查：" + sdf.format(new Date(lastCheckMs))) : "";
+
+        if (lastCheckMs <= 0L) {
+            tvFwCheckStatus.setText("尚未檢查過官方新版韌體（點下方按鈕可立即查詢，免開 Zepp）");
+            tvFwCheckStatus.setTextColor(Color.parseColor("#B0BEC5"));
+        } else if (hasUpdate && !latestVer.isEmpty()) {
+            String sizePart = totalBytes > 0L ? ("（" + ZeppFirmwareChecker.formatSize(totalBytes) + "）") : "";
+            tvFwCheckStatus.setText("🆕 發現官方新版韌體：v" + latestVer + sizePart + timePart);
+            tvFwCheckStatus.setTextColor(Color.parseColor("#FFD54F"));
+        } else {
+            String curLabel = !watchFw.isEmpty() ? ("v" + watchFw) : (!latestVer.isEmpty() ? ("v" + latestVer) : "最新");
+            tvFwCheckStatus.setText("✅ 目前已是最新官方版本 (" + curLabel + ")" + timePart);
+            tvFwCheckStatus.setTextColor(Color.parseColor("#81C784"));
+        }
+
+        if (tvFwChangeLog != null) {
+            if (changeLog != null && !changeLog.trim().isEmpty()) {
+                String header = !latestVer.isEmpty()
+                        ? ("📄 官方 v" + latestVer
+                        + (totalBytes > 0L ? (" · " + ZeppFirmwareChecker.formatSize(totalBytes)) : "")
+                        + (!fileName.isEmpty() ? ("\n📦 " + fileName) : "")
+                        + "\n\n")
+                        : "";
+                tvFwChangeLog.setText(header + changeLog.trim());
+                tvFwChangeLog.setVisibility(View.VISIBLE);
+            } else {
+                tvFwChangeLog.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private void runManualFirmwareCheck(final boolean previewLatestRelease) {
+        if (tvFwCheckStatus == null) return;
+        SharedPreferences prefs = getSafePrefs();
+        final String realFw = ZeppFirmwareChecker.stripLeadingV(prefs.getString(KEY_WATCH_FW_VERSION, ""));
+        final String watchHw = prefs.getString(KEY_WATCH_HW_VERSION, "");
+        final int devSrc = prefs.getInt(KEY_WATCH_DEVICE_SOURCE, 0);
+        final int pid = prefs.getInt(KEY_WATCH_PRODUCT_ID, 0);
+        final int pver = prefs.getInt(KEY_WATCH_PRODUCT_VERSION, 0);
+        final boolean effectivePreview = previewLatestRelease || realFw.isEmpty();
+        final String queryFw = effectivePreview ? ZeppFirmwareChecker.PREVIEW_BASELINE_VERSION : realFw;
+
+        final String appToken = credentials().getString(KEY_ZEPP_APP_TOKEN, "");
+        final String userId = credentials().getString(KEY_ZEPP_USER_ID, "");
+        final String apiHost = credentials().getString(KEY_ZEPP_API_HOST, "");
+
+        tvFwCheckStatus.setText(effectivePreview
+                ? "⏳ 正在向 Zepp 官方雲端查詢最新正式版與更新日誌..."
+                : "⏳ 正在比對官方新版韌體 (目前 v" + realFw + ")...");
+        tvFwCheckStatus.setTextColor(Color.parseColor("#4FC3F7"));
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final ZeppFirmwareChecker.WatchInfo wi =
+                        new ZeppFirmwareChecker.WatchInfo(queryFw, watchHw, devSrc, pid, pver);
+                final ZeppFirmwareChecker.UpdateResult res =
+                        ZeppFirmwareChecker.checkForUpdate(wi, appToken, userId, apiHost);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isDestroyed() || isFinishing()) return;
+                        if (!res.ok) {
+                            tvFwCheckStatus.setText("❌ 檢查失敗：" + res.errorMessage);
+                            tvFwCheckStatus.setTextColor(Color.parseColor("#FF8A80"));
+                            return;
+                        }
+                        boolean realHasUpdate = !effectivePreview
+                                ? res.hasUpdate
+                                : (!realFw.isEmpty() && !res.latestVersion.isEmpty()
+                                        && ZeppFirmwareChecker.compareVersions(res.latestVersion, realFw) > 0);
+                        String shownLatest = !res.latestVersion.isEmpty() ? res.latestVersion : realFw;
+
+                        SharedPreferences.Editor ed = getSafePrefs().edit()
+                                .putLong(KEY_FW_LAST_CHECK_MS, res.checkedAtMs)
+                                .putString(KEY_FW_LATEST_VERSION, shownLatest)
+                                .putBoolean(KEY_FW_HAS_UPDATE, realHasUpdate)
+                                .putString(KEY_FW_CHECKED_FOR_VER, realFw);
+                        if (!res.changeLog.isEmpty()) {
+                            ed.putString(KEY_FW_CHANGELOG, res.changeLog.length() > 4000
+                                    ? res.changeLog.substring(0, 4000)
+                                    : res.changeLog);
+                        }
+                        if (res.totalBytes > 0L) {
+                            ed.putLong(KEY_FW_TOTAL_BYTES, res.totalBytes);
+                        }
+                        if (!res.primaryFileName.isEmpty()) {
+                            ed.putString(KEY_FW_FILE_NAME, res.primaryFileName);
+                        }
+                        ed.apply();
+
+                        refreshFirmwareCardUI();
+                        if (effectivePreview && realFw.isEmpty() && !res.latestVersion.isEmpty()) {
+                            tvFwCheckStatus.setText("ℹ️ 官方最新正式版：v" + res.latestVersion
+                                    + (res.totalBytes > 0L ? ("（" + ZeppFirmwareChecker.formatSize(res.totalBytes) + "）") : "")
+                                    + "（尚未收到 Notify 回報手錶目前版本）");
+                            tvFwCheckStatus.setTextColor(Color.parseColor("#4FC3F7"));
+                        }
+                    }
+                });
+            }
+        }, "Balance2Fix-ManualFwCheck").start();
     }
 
     @Override
@@ -202,30 +387,61 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
-    @SuppressWarnings("deprecation")
     private SharedPreferences getSafePrefs() {
-        try {
-            return getSharedPreferences(PREFS_NAME, Context.MODE_WORLD_READABLE);
-        } catch (Throwable t) {
-            return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        }
+        return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
-    private void makePrefsWorldReadable() {
-        try {
-            File dataDir = new File(getApplicationInfo().dataDir);
-            dataDir.setExecutable(true, false);
-            dataDir.setReadable(true, false);
-            File prefsDir = new File(dataDir, "shared_prefs");
-            if (prefsDir.exists()) {
-                prefsDir.setExecutable(true, false);
-                prefsDir.setReadable(true, false);
+    private SharedPreferences credentials() {
+        return getSharedPreferences("private_credentials", Context.MODE_PRIVATE);
+    }
+
+    private void migratePrivateSettings() {
+        File dir = new File(getApplicationInfo().dataDir, "shared_prefs");
+        // Revoke file permissions left by earlier releases, including a possible backup.
+        for (File file : new File[]{dir, new File(dir, PREFS_NAME + ".xml"), new File(dir, PREFS_NAME + ".xml.bak")}) {
+            if (!file.exists()) continue;
+            try {
+                android.system.Os.chmod(file.getPath(), file.isDirectory() ? 0700 : 0600);
+            } catch (android.system.ErrnoException ignored) {}
+        }
+        SharedPreferences old = getSafePrefs();
+        SharedPreferences secret = credentials();
+        SharedPreferences.Editor copy = secret.edit();
+        SharedPreferences.Editor remove = old.edit();
+        boolean migrate = false;
+        for (String key : new String[]{KEY_HA_TOKEN, KEY_ZEPP_APP_TOKEN, KEY_ZEPP_USER_ID, KEY_ZEPP_API_HOST}) {
+            if (old.contains(key)) {
+                if (!secret.contains(key)) copy.putString(key, old.getString(key, ""));
+                remove.remove(key);
+                migrate = true;
             }
-            File prefsFile = new File(prefsDir, PREFS_NAME + ".xml");
-            if (prefsFile.exists()) {
-                prefsFile.setReadable(true, false);
+        }
+        if (migrate && copy.commit()) remove.commit();
+    }
+
+    private void sendWithReceipt(Intent command, boolean showSuccess) {
+        android.os.Handler handler = new android.os.Handler(getMainLooper());
+        String action = command.getAction();
+        Runnable timeout = () -> {
+            if (isDestroyed() || isFinishing()) return;
+            String msg = "尚未收到 Notify 確認，請開啟 Notify 並確認模組已載入後重試";
+            if (ACTION_INSTALL_ZPK.equals(action)) setZpkStatus(msg, "#FFB74D");
+            else if (ACTION_ONE_CLICK_AGPS.equals(action)) tvAgpsProgress.setText(msg);
+            else Toast.makeText(this, "設定已儲存。" + msg, Toast.LENGTH_LONG).show();
+        };
+        command.putExtra("receipt", new android.os.ResultReceiver(handler) {
+            private boolean delivered;
+            @Override protected void onReceiveResult(int code, Bundle data) {
+                if (delivered) return;
+                delivered = true;
+                handler.removeCallbacks(timeout);
+                if (showSuccess && !isDestroyed() && !isFinishing()) {
+                    Toast.makeText(MainActivity.this, "Notify 已收到設定", Toast.LENGTH_SHORT).show();
+                }
             }
-        } catch (Throwable ignored) {}
+        });
+        handler.postDelayed(timeout, 8000L);
+        sendBroadcast(command);
     }
 
     private void loadPrefsIntoUI() {
@@ -237,7 +453,6 @@ public class MainActivity extends Activity {
                     .putInt(KEY_AGPS_FORMAT, curFmt)
                     .putBoolean(KEY_AGPS_MIGRATED_EPO_V1, true)
                     .apply();
-            makePrefsWorldReadable();
         }
         suppressSwitchCallback = true;
         swWeather.setChecked(prefs.getBoolean(KEY_WEATHER_FIX, true));
@@ -252,23 +467,27 @@ public class MainActivity extends Activity {
         if (swWhoscall != null) {
             swWhoscall.setChecked(prefs.getBoolean(KEY_WHOSCALL_BRIDGE, true));
         }
+        if (swFwUpdateCheck != null) {
+            swFwUpdateCheck.setChecked(prefs.getBoolean(KEY_FW_UPDATE_CHECK, true));
+        }
         if (etHaUrl != null) {
             etHaUrl.setText(prefs.getString(KEY_HA_URL, ""));
         }
         if (etHaToken != null) {
-            etHaToken.setText(prefs.getString(KEY_HA_TOKEN, ""));
+            etHaToken.setText(credentials().getString(KEY_HA_TOKEN, ""));
         }
         if (etHaFilter != null) {
             etHaFilter.setText(prefs.getString(KEY_HA_FILTER, ""));
         }
         if (etZeppToken != null) {
-            etZeppToken.setText(prefs.getString(KEY_ZEPP_APP_TOKEN, ""));
+            etZeppToken.setText(credentials().getString(KEY_ZEPP_APP_TOKEN, ""));
         }
         if (etCustomAppNames != null) {
             etCustomAppNames.setText(prefs.getString(KEY_CUSTOM_APP_NAMES, ""));
         }
         suppressSwitchCallback = false;
         refreshAgpsTimestampsUI();
+        refreshFirmwareCardUI();
     }
 
     private static String normalizeHaUrl(String raw) {
@@ -284,9 +503,9 @@ public class MainActivity extends Activity {
         if (suppressSwitchCallback) return;
         SharedPreferences prefs = getSafePrefs();
         String haUrl = etHaUrl != null ? normalizeHaUrl(etHaUrl.getText().toString()) : prefs.getString(KEY_HA_URL, "");
-        String haToken = etHaToken != null ? etHaToken.getText().toString().trim() : prefs.getString(KEY_HA_TOKEN, "");
+        String haToken = etHaToken != null ? etHaToken.getText().toString().trim() : credentials().getString(KEY_HA_TOKEN, "");
         String haFilter = etHaFilter != null ? etHaFilter.getText().toString().trim() : prefs.getString(KEY_HA_FILTER, "");
-        String zeppToken = etZeppToken != null ? etZeppToken.getText().toString().trim() : prefs.getString(KEY_ZEPP_APP_TOKEN, "");
+        String zeppToken = etZeppToken != null ? etZeppToken.getText().toString().trim() : credentials().getString(KEY_ZEPP_APP_TOKEN, "");
         String customAppNames = etCustomAppNames != null ? etCustomAppNames.getText().toString() : prefs.getString(KEY_CUSTOM_APP_NAMES, "");
         prefs.edit()
                 .putBoolean(KEY_WEATHER_FIX, swWeather.isChecked())
@@ -295,13 +514,12 @@ public class MainActivity extends Activity {
                 .putBoolean(KEY_VOIP_CALL_FIX, swVoipCall != null ? swVoipCall.isChecked() : true)
                 .putBoolean(KEY_HA_BRIDGE_FIX, swHaBridge != null ? swHaBridge.isChecked() : true)
                 .putBoolean(KEY_WHOSCALL_BRIDGE, swWhoscall != null ? swWhoscall.isChecked() : true)
+                .putBoolean(KEY_FW_UPDATE_CHECK, swFwUpdateCheck != null ? swFwUpdateCheck.isChecked() : true)
                 .putString(KEY_HA_URL, haUrl)
-                .putString(KEY_HA_TOKEN, haToken)
                 .putString(KEY_HA_FILTER, haFilter)
-                .putString(KEY_ZEPP_APP_TOKEN, zeppToken)
                 .putString(KEY_CUSTOM_APP_NAMES, customAppNames)
                 .apply();
-        makePrefsWorldReadable();
+        credentials().edit().putString(KEY_HA_TOKEN, haToken).putString(KEY_ZEPP_APP_TOKEN, zeppToken).apply();
         broadcastConfigToNotify(true);
     }
 
@@ -316,20 +534,20 @@ public class MainActivity extends Activity {
         intent.putExtra(KEY_VOIP_CALL_FIX, prefs.getBoolean(KEY_VOIP_CALL_FIX, true));
         intent.putExtra(KEY_HA_BRIDGE_FIX, prefs.getBoolean(KEY_HA_BRIDGE_FIX, true));
         intent.putExtra(KEY_WHOSCALL_BRIDGE, prefs.getBoolean(KEY_WHOSCALL_BRIDGE, true));
+        intent.putExtra(KEY_FW_UPDATE_CHECK, prefs.getBoolean(KEY_FW_UPDATE_CHECK, true));
         intent.putExtra(KEY_HA_URL, prefs.getString(KEY_HA_URL, ""));
-        intent.putExtra(KEY_HA_TOKEN, prefs.getString(KEY_HA_TOKEN, ""));
+        intent.putExtra(KEY_HA_TOKEN, credentials().getString(KEY_HA_TOKEN, ""));
         intent.putExtra(KEY_HA_FILTER, prefs.getString(KEY_HA_FILTER, ""));
-        intent.putExtra(KEY_ZEPP_APP_TOKEN, prefs.getString(KEY_ZEPP_APP_TOKEN, ""));
-        intent.putExtra(KEY_ZEPP_USER_ID, prefs.getString(KEY_ZEPP_USER_ID, ""));
-        intent.putExtra(KEY_ZEPP_API_HOST, prefs.getString(KEY_ZEPP_API_HOST, ""));
+        intent.putExtra(KEY_ZEPP_APP_TOKEN, credentials().getString(KEY_ZEPP_APP_TOKEN, ""));
+        intent.putExtra(KEY_ZEPP_USER_ID, credentials().getString(KEY_ZEPP_USER_ID, ""));
+        intent.putExtra(KEY_ZEPP_API_HOST, credentials().getString(KEY_ZEPP_API_HOST, ""));
         intent.putExtra(KEY_CUSTOM_APP_NAMES, prefs.getString(KEY_CUSTOM_APP_NAMES, ""));
         int fmt = prefs.getInt(KEY_AGPS_FORMAT, 5);
         if (fmt != 2 && fmt != 5) fmt = 5;
         intent.putExtra(KEY_AGPS_FORMAT, fmt);
-        sendBroadcast(intent);
-        if (showToast) {
-            Toast.makeText(this, "已即時同步設定至 Notify for Amazfit", Toast.LENGTH_SHORT).show();
-        }
+        SwitchReceiver.publish(this);
+        if (showToast) sendWithReceipt(intent, true);
+        else sendBroadcast(intent);
     }
 
     private void requestStatusFromNotify() {
@@ -628,6 +846,14 @@ public class MainActivity extends Activity {
                 "非聯絡人電信來電時，透過藍牙 HFP (+CLIP) 與系統 Telecom 將 Whoscall 辨識名稱／詐騙標籤直接顯示於手錶來電畫面與最近通話（需於 LSPosed 勾選 Whoscall 與 藍牙 作用域）",
                 swWhoscall
         ));
+        addSpacer(root, 10);
+
+        swFwUpdateCheck = new Switch(this);
+        root.addView(createSwitchCard(
+                "🔔 官方韌體新版檢查與提醒 (免開 Zepp)",
+                "每天自動向 Zepp 官方雲端比對手錶最新系統韌體（免安裝 Zepp、免填 Token 即可運作），發現新版時自動發送系統通知並顯示更新日誌",
+                swFwUpdateCheck
+        ));
 
         CompoundButton.OnCheckedChangeListener listener = new CompoundButton.OnCheckedChangeListener() {
             @Override
@@ -641,6 +867,61 @@ public class MainActivity extends Activity {
         swVoipCall.setOnCheckedChangeListener(listener);
         swHaBridge.setOnCheckedChangeListener(listener);
         swWhoscall.setOnCheckedChangeListener(listener);
+        swFwUpdateCheck.setOnCheckedChangeListener(listener);
+
+        addSpacer(root, 16);
+        root.addView(createSectionTitle("📦 官方韌體更新檢查 (免 Zepp)", "#80CBC4"));
+
+        LinearLayout fwCard = createCard("#18202C", "#2B3A4E");
+
+        tvFwWatchInfo = new TextView(this);
+        tvFwWatchInfo.setTextColor(Color.parseColor("#CFD8DC"));
+        tvFwWatchInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tvFwWatchInfo.setPadding(0, 0, 0, dp(4));
+        fwCard.addView(tvFwWatchInfo);
+
+        tvFwCheckStatus = new TextView(this);
+        tvFwCheckStatus.setTextColor(Color.parseColor("#B0BEC5"));
+        tvFwCheckStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        tvFwCheckStatus.setPadding(0, 0, 0, dp(10));
+        fwCard.addView(tvFwCheckStatus);
+
+        tvFwChangeLog = new TextView(this);
+        tvFwChangeLog.setTextColor(Color.parseColor("#DCE775"));
+        tvFwChangeLog.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tvFwChangeLog.setPadding(dp(10), dp(8), dp(10), dp(8));
+        GradientDrawable clBg = new GradientDrawable();
+        clBg.setColor(Color.parseColor("#111923"));
+        clBg.setCornerRadius(dp(8));
+        clBg.setStroke(dp(1), Color.parseColor("#243344"));
+        tvFwChangeLog.setBackground(clBg);
+        tvFwChangeLog.setVisibility(View.GONE);
+        LinearLayout.LayoutParams lpCl = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lpCl.bottomMargin = dp(10);
+        fwCard.addView(tvFwChangeLog, lpCl);
+
+        Button btnCheckFwNow = createStyledButton("🔍 立即檢查官方新版韌體", "#0277BD");
+        btnCheckFwNow.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                runManualFirmwareCheck(false);
+            }
+        });
+        fwCard.addView(btnCheckFwNow);
+
+        addSpacer(fwCard, 8);
+
+        Button btnPreviewFwLog = createStyledButton("📋 查看最新正式版更新日誌 (預覽)", "#37474F");
+        btnPreviewFwLog.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                runManualFirmwareCheck(true);
+            }
+        });
+        fwCard.addView(btnPreviewFwLog);
+
+        root.addView(fwCard);
 
         addSpacer(root, 16);
         root.addView(createSectionTitle("快速捷徑與測試", "#80CBC4"));
@@ -687,7 +968,7 @@ public class MainActivity extends Activity {
                     test.putExtra("is_spam", true);
                     test.putExtra("source", "self_test");
                     test.putExtra("ts", now);
-                    sendBroadcast(test);
+                    BridgeIpc.sendReport(MainActivity.this, test);
                 }
                 if (tvWhoscallLast != null) {
                     tvWhoscallLast.setVisibility(View.VISIBLE);
@@ -743,14 +1024,13 @@ public class MainActivity extends Activity {
                     return;
                 }
                 getSafePrefs().edit().putInt(KEY_AGPS_FORMAT, 5).apply();
-                makePrefsWorldReadable();
                 tvAgpsProgress.setVisibility(View.VISIBLE);
                 tvAgpsProgress.setText("⏳ 正在通知 Notify 背景下載最新 Zepp 官方 ELPO 星曆（無 Token 自動改 EPO）...");
                 Intent intent = new Intent(ACTION_ONE_CLICK_AGPS);
                 intent.setPackage("com.mc.amazfit1");
                 intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
                 intent.putExtra(KEY_AGPS_FORMAT, 5);
-                sendBroadcast(intent);
+                sendWithReceipt(intent, false);
             }
         });
         agpsCard.addView(btnOneClickElpo);
@@ -766,14 +1046,13 @@ public class MainActivity extends Activity {
                     return;
                 }
                 getSafePrefs().edit().putInt(KEY_AGPS_FORMAT, 2).apply();
-                makePrefsWorldReadable();
                 tvAgpsProgress.setVisibility(View.VISIBLE);
                 tvAgpsProgress.setText("⏳ 正在通知 Notify 背景下載最新 FreeMyBand EPO 星曆並高速傳送至手錶...");
                 Intent intent = new Intent(ACTION_ONE_CLICK_AGPS);
                 intent.setPackage("com.mc.amazfit1");
                 intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
                 intent.putExtra(KEY_AGPS_FORMAT, 2);
-                sendBroadcast(intent);
+                sendWithReceipt(intent, false);
             }
         });
         agpsCard.addView(btnOneClickEpo);
@@ -1129,20 +1408,17 @@ public class MainActivity extends Activity {
                     public void run() {
                         if (tok != null && !tok.isEmpty()) {
                             if (etZeppToken != null) etZeppToken.setText(tok);
-                            SharedPreferences prefs = getSafePrefs();
-                            prefs.edit()
+                            credentials().edit()
                                     .putString(KEY_ZEPP_APP_TOKEN, tok)
                                     .putString(KEY_ZEPP_USER_ID, uid)
                                     .putString(KEY_ZEPP_API_HOST, apiHost)
                                     .apply();
-                            makePrefsWorldReadable();
                             saveAndSyncConfig();
                             if (tvZeppTokenResult != null) {
-                                String preview = tok.length() > 16 ? (tok.substring(0, 12) + "..." + tok.substring(tok.length() - 4)) : tok;
                                 String extra = (uid.isEmpty() ? "" : (" | uid=" + uid))
                                         + (apiHost.isEmpty() ? "" : (" | " + apiHost))
                                         + (localCount > 0 ? ("\n📦 已同步 " + localCount + " 個 Zepp 本機快取小程式名稱與縮圖") : "");
-                                tvZeppTokenResult.setText("✅ 成功讀取 Zepp apptoken (" + preview + ")" + extra + "\n⏳ 正在自動測試雲端查詢...");
+                                tvZeppTokenResult.setText("✅ 成功讀取 Zepp apptoken" + extra + "\n⏳ 正在自動測試雲端查詢...");
                                 tvZeppTokenResult.setTextColor(Color.parseColor("#81C784"));
                             }
                             testZeppTokenAndLookup();
@@ -1386,9 +1662,8 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        SharedPreferences prefs = getSafePrefs();
-        final String uid = prefs.getString(KEY_ZEPP_USER_ID, "");
-        final String apiHost = prefs.getString(KEY_ZEPP_API_HOST, "");
+        final String uid = credentials().getString(KEY_ZEPP_USER_ID, "");
+        final String apiHost = credentials().getString(KEY_ZEPP_API_HOST, "");
         saveAndSyncConfig();
         if (tvZeppTokenResult != null) {
             tvZeppTokenResult.setVisibility(View.VISIBLE);
@@ -1552,7 +1827,7 @@ public class MainActivity extends Activity {
         installIntent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
         installIntent.putExtra("zpk_device_zip_bytes", deviceZipBytes);
         installIntent.putExtra("zpk_app_label", label);
-        sendBroadcast(installIntent);
+        runOnUiThread(() -> sendWithReceipt(installIntent, false));
     }
 
     private static byte[] readAllBytes(InputStream is, int maxBytes) throws Exception {

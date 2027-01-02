@@ -45,7 +45,6 @@ public class NotifyWeatherHook {
     private static volatile NotifyAutoResolver.ResolvedTargets sAutoTargets = null;
     private static final String ACTION_TRIGGER_SYNC = "com.amazfit.balance2fix.TRIGGER_SYNC";
     private static final String ACTION_DUMP_GATT = "com.amazfit.balance2fix.DUMP_GATT";
-    private static final String ACTION_GATT_RESULT = "com.amazfit.balance2fix.GATT_RESULT";
     private static final String ACTION_PAIR_UNLOCK_CHAR = "com.amazfit.balance2fix.PAIR_UNLOCK_CHAR";
     private static final String ACTION_AGPS_INTERNAL_PROGRESS = "com.amazfit.balance2fix.AGPS_INTERNAL_PROGRESS";
 
@@ -56,6 +55,17 @@ public class NotifyWeatherHook {
     private static volatile boolean sEnableVoipCallFix = true;
     private static volatile boolean sEnableHaBridge = true;
     private static volatile boolean sEnableWhoscallBridge = true;
+    private static volatile boolean sEnableFwUpdateCheck = true;
+    private static volatile ClassLoader sNotifyClassLoader = null;
+    private static final AtomicBoolean sFwCheckInFlight = new AtomicBoolean(false);
+    private static volatile long sFwLastCheckMs = 0L;
+    private static volatile String sFwLatestVersion = "";
+    private static volatile boolean sFwHasUpdate = false;
+    private static volatile String sFwChangeLog = "";
+    private static volatile long sFwTotalBytes = 0L;
+    private static volatile String sFwCheckedForVer = "";
+    private static volatile String sFwFileName = "";
+    private static volatile String sFwLastNotifiedVer = "";
     private static volatile String sHaUrl = "";
     private static volatile String sHaToken = "";
     private static volatile String sHaFilter = "";
@@ -74,7 +84,6 @@ public class NotifyWeatherHook {
     private static volatile java.lang.ref.WeakReference<android.app.Activity> sCurrentBandSettingsActivity = null;
     private static volatile android.app.ProgressDialog sCustomAgpsProgressDialog = null;
     private static volatile int sCurrentAgpsTotalBytes = 0;
-    private static volatile boolean sAgpsTransferActive = false;
     private static volatile long sAgpsTransferStartMs = 0L;
     private static volatile boolean sLoggedAgpsBleParams = false;
     private static volatile int sLastAgpsInstallStatus = -1;
@@ -82,7 +91,7 @@ public class NotifyWeatherHook {
     private static volatile long sWatchAgpsCapMask = 0L;
     private static volatile long sLastProgressBroadcastMs = 0L;
     private static volatile long sLastCompletedAgpsTransferMs = 0L;
-    private static volatile long sAgpsHandshakeSeq = 0L;
+    private static final TransferGate TRANSFERS = new TransferGate();
     private static volatile long sLastEndpoint42EventMs = 0L;
 
     private static final String PREF_MOD_WEATHER = "balance2_mod_enable_weather";
@@ -91,6 +100,15 @@ public class NotifyWeatherHook {
     private static final String PREF_MOD_VOIP_CALL = "balance2_mod_enable_voip_call";
     private static final String PREF_MOD_HA_BRIDGE = "balance2_mod_enable_ha_bridge";
     private static final String PREF_MOD_WHOSCALL = "balance2_mod_enable_whoscall";
+    private static final String PREF_MOD_FW_UPDATE_CHECK = "balance2_mod_enable_fw_update_check";
+    private static final String PREF_FW_LAST_CHECK_MS = "balance2_fw_last_check_ms";
+    private static final String PREF_FW_LATEST_VER = "balance2_fw_latest_ver";
+    private static final String PREF_FW_HAS_UPDATE = "balance2_fw_has_update";
+    private static final String PREF_FW_CHANGELOG = "balance2_fw_changelog";
+    private static final String PREF_FW_TOTAL_BYTES = "balance2_fw_total_bytes";
+    private static final String PREF_FW_CHECKED_FOR_VER = "balance2_fw_checked_for_ver";
+    private static final String PREF_FW_FILE_NAME = "balance2_fw_file_name";
+    private static final String PREF_FW_LAST_NOTIFIED_VER = "balance2_fw_last_notified_ver";
     private static final String PREF_MOD_HA_URL = "balance2_mod_ha_url";
     private static final String PREF_MOD_HA_TOKEN = "balance2_mod_ha_token";
     private static final String PREF_MOD_HA_FILTER = "balance2_mod_ha_filter";
@@ -120,9 +138,17 @@ public class NotifyWeatherHook {
     private static final String ACTION_NOTIFY_WEATHER_FAILED_UUID = "d6ff1901-69d0-471d-ab45-d710f44ed1ae";
 
     // Cached real city & coordinates from external provider (Breezy Weather / Gadgetbridge) or prefs
-    private static volatile String sRealCityName = null;
-    private static volatile Double sRealLatitude = null;
-    private static volatile Double sRealLongitude = null;
+    private static final class WeatherLocation {
+        final String city;
+        final Double lat, lon;
+        WeatherLocation(String city, Double lat, Double lon) {
+            this.city = city;
+            this.lat = lat;
+            this.lon = lon;
+        }
+    }
+    private static volatile long sWeatherWriteUntil;
+    private static volatile WeatherLocation sLocation = new WeatherLocation(null, null, null);
     private static volatile String sActiveWatchLocationKey = "notify";
 
     // Cached application context
@@ -145,11 +171,42 @@ public class NotifyWeatherHook {
     private static volatile String sSendRawBleMethodName = "F";
 
     // Cached hourly forecast list (A in Lre8/Loe8) to prevent Notify from clearing it
-    private static volatile ArrayList<?> sCachedHourlyForecastList = null;
+    private static volatile HourlyForecast sHourly;
+
+    private static final class HourlyForecast {
+        final String city;
+        final double lat, lon;
+        final long savedAt = android.os.SystemClock.elapsedRealtime();
+        final ArrayList<?> rows;
+
+        HourlyForecast(String city, double lat, double lon, ArrayList<?> rows) {
+            this.city = city;
+            this.lat = lat;
+            this.lon = lon;
+            this.rows = new ArrayList<>(rows);
+        }
+    }
+
+    private static void syncHourly(Object data, boolean save) {
+        String field = resolveWeatherHourlyField(data.getClass());
+        if (field == null) return;
+        String city = (String) HookBridge.getObjectField(data, "i");
+        if (city == null || city.trim().isEmpty()) return;
+        double lat = HookBridge.getDoubleField(data, "q");
+        double lon = HookBridge.getDoubleField(data, resolveWeatherLonField(data.getClass()));
+        ArrayList<?> rows = (ArrayList<?>) HookBridge.getObjectField(data, field);
+        HourlyForecast cached = sHourly;
+        if (rows != null && !rows.isEmpty()) {
+            if (save) sHourly = new HourlyForecast(city.trim(), lat, lon, rows);
+        } else if (cached != null && city.trim().equals(cached.city)
+                && Math.abs(lat - cached.lat) < 0.01 && Math.abs(lon - cached.lon) < 0.01
+                && android.os.SystemClock.elapsedRealtime() - cached.savedAt < 3600000L) {
+            HookBridge.setObjectField(data, field, new ArrayList<>(cached.rows));
+        }
+    }
 
     // Sync state & throttling
     private static volatile long sLastSyncTimestamp = 0L;
-    private static volatile boolean sIsCustomSyncRunning = false;
     private static volatile long sLastAgpsSyncTimestamp = 0L;
     private static final long AGPS_SYNC_INTERVAL_MS = 6L * 60L * 60L * 1000L; // 6 hours
     private static volatile long sLastHttpProxyTimeMs = 0L;
@@ -345,7 +402,7 @@ public class NotifyWeatherHook {
                 try {
                     double lat = (Double) HookBridge.callMethod(prefs, pair[0]);
                     double lon = (Double) HookBridge.callMethod(prefs, pair[1]);
-                    if (Math.abs(lat) > 0.001 || Math.abs(lon) > 0.001) {
+                    if (validCoordinates(lat, lon)) {
                         return new double[]{lat, lon};
                     }
                 } catch (Throwable ignored) {
@@ -370,7 +427,7 @@ public class NotifyWeatherHook {
     }
 
     private void installHooks(String packageName, final ClassLoader cl, android.content.pm.ApplicationInfo appInfo) {
-        logInfo("Initializing NotifyBalance2Fix (v4.4 [" + HookBridge.getApiDescription()
+        logInfo("Initializing NotifyBalance2Fix (v3.9.2 [" + HookBridge.getApiDescription()
                 + "] - Dynamic Auto-Resolver + Weather + ZeppOS 6 AGPS + HyperOS Unlock + VoIP + HA 0xA0) for " + packageName);
 
         resolveAutoTargetsIfNeeded(appInfo);
@@ -411,6 +468,12 @@ public class NotifyWeatherHook {
         return sEnableBtUnlock;
     }
 
+    static void updateCallSwitches(boolean voip, boolean whoscall) {
+        sEnableVoipCallFix = voip;
+        sEnableWhoscallBridge = whoscall;
+        WhoscallCallerIdBridge.setEnabled(whoscall);
+    }
+
     private static boolean isVoipCallFixEnabled(ClassLoader cl) {
         return sEnableVoipCallFix;
     }
@@ -427,9 +490,23 @@ public class NotifyWeatherHook {
                 if (sp.contains(PREF_MOD_WEATHER)) sEnableWeatherFix = sp.getBoolean(PREF_MOD_WEATHER, true);
                 if (sp.contains(PREF_MOD_AGPS)) sEnableAgpsFix = sp.getBoolean(PREF_MOD_AGPS, true);
                 if (sp.contains(PREF_MOD_BT_UNLOCK)) sEnableBtUnlock = sp.getBoolean(PREF_MOD_BT_UNLOCK, true);
-                if (sp.contains(PREF_MOD_VOIP_CALL)) sEnableVoipCallFix = sp.getBoolean(PREF_MOD_VOIP_CALL, true);
+                if (!SwitchReceiver.received && sp.contains(PREF_MOD_VOIP_CALL)) sEnableVoipCallFix = sp.getBoolean(PREF_MOD_VOIP_CALL, true);
                 if (sp.contains(PREF_MOD_HA_BRIDGE)) sEnableHaBridge = sp.getBoolean(PREF_MOD_HA_BRIDGE, true);
-                if (sp.contains(PREF_MOD_WHOSCALL)) sEnableWhoscallBridge = sp.getBoolean(PREF_MOD_WHOSCALL, true);
+                if (!SwitchReceiver.received && sp.contains(PREF_MOD_WHOSCALL)) sEnableWhoscallBridge = sp.getBoolean(PREF_MOD_WHOSCALL, true);
+                if (sp.contains(PREF_MOD_FW_UPDATE_CHECK)) sEnableFwUpdateCheck = sp.getBoolean(PREF_MOD_FW_UPDATE_CHECK, true);
+                long savedFwCheck = sp.getLong(PREF_FW_LAST_CHECK_MS, 0L);
+                if (savedFwCheck > sFwLastCheckMs) {
+                    sFwLastCheckMs = savedFwCheck;
+                    sFwLatestVersion = sp.getString(PREF_FW_LATEST_VER, "");
+                    sFwHasUpdate = sp.getBoolean(PREF_FW_HAS_UPDATE, false);
+                    sFwChangeLog = sp.getString(PREF_FW_CHANGELOG, "");
+                    sFwTotalBytes = sp.getLong(PREF_FW_TOTAL_BYTES, 0L);
+                    sFwCheckedForVer = sp.getString(PREF_FW_CHECKED_FOR_VER, "");
+                    sFwFileName = sp.getString(PREF_FW_FILE_NAME, "");
+                }
+                if (sp.contains(PREF_FW_LAST_NOTIFIED_VER)) {
+                    sFwLastNotifiedVer = sp.getString(PREF_FW_LAST_NOTIFIED_VER, "");
+                }
                 if (sp.contains(PREF_MOD_HA_URL)) sHaUrl = sp.getString(PREF_MOD_HA_URL, "");
                 if (sp.contains(PREF_MOD_HA_TOKEN)) sHaToken = sp.getString(PREF_MOD_HA_TOKEN, "");
                 if (sp.contains(PREF_MOD_HA_FILTER)) sHaFilter = sp.getString(PREF_MOD_HA_FILTER, "");
@@ -448,9 +525,10 @@ public class NotifyWeatherHook {
                             .apply();
                 }
                 long savedUpd = sp.getLong(PREF_AGPS_LAST_UPDATE_MS, 0L);
-                if (savedUpd > sAgpsLastUpdateMs) sAgpsLastUpdateMs = savedUpd;
-                long savedExp = sp.getLong(PREF_AGPS_EXPIRE_MS, 0L);
-                if (savedExp > sAgpsExpireMs) sAgpsExpireMs = savedExp;
+                if (savedUpd > sAgpsLastUpdateMs) {
+                    sAgpsLastUpdateMs = savedUpd;
+                    sAgpsExpireMs = sp.getLong(PREF_AGPS_EXPIRE_MS, 0L);
+                }
             }
             // 2. Also check module preferences via HookBridge (libxposed RemotePreferences or legacy XSharedPreferences)
             try {
@@ -465,38 +543,25 @@ public class NotifyWeatherHook {
                     if (xsp.contains(MainActivity.KEY_BT_UNLOCK)) {
                         sEnableBtUnlock = xsp.getBoolean(MainActivity.KEY_BT_UNLOCK, sEnableBtUnlock);
                     }
-                    if (xsp.contains(MainActivity.KEY_VOIP_CALL_FIX)) {
+                    if (!SwitchReceiver.received && xsp.contains(MainActivity.KEY_VOIP_CALL_FIX)) {
                         sEnableVoipCallFix = xsp.getBoolean(MainActivity.KEY_VOIP_CALL_FIX, sEnableVoipCallFix);
                     }
                     if (xsp.contains(MainActivity.KEY_HA_BRIDGE_FIX)) {
                         sEnableHaBridge = xsp.getBoolean(MainActivity.KEY_HA_BRIDGE_FIX, sEnableHaBridge);
                     }
-                    if (xsp.contains(MainActivity.KEY_WHOSCALL_BRIDGE)) {
+                    if (!SwitchReceiver.received && xsp.contains(MainActivity.KEY_WHOSCALL_BRIDGE)) {
                         sEnableWhoscallBridge = xsp.getBoolean(MainActivity.KEY_WHOSCALL_BRIDGE, sEnableWhoscallBridge);
+                    }
+                    if (xsp.contains(MainActivity.KEY_FW_UPDATE_CHECK)) {
+                        sEnableFwUpdateCheck = xsp.getBoolean(MainActivity.KEY_FW_UPDATE_CHECK, sEnableFwUpdateCheck);
                     }
                     if (xsp.contains(MainActivity.KEY_HA_URL)) {
                         String u = xsp.getString(MainActivity.KEY_HA_URL, "");
                         if (u != null && !u.isEmpty()) sHaUrl = u;
                     }
-                    if (xsp.contains(MainActivity.KEY_HA_TOKEN)) {
-                        String tk = xsp.getString(MainActivity.KEY_HA_TOKEN, "");
-                        if (tk != null && !tk.isEmpty()) sHaToken = tk;
-                    }
                     if (xsp.contains(MainActivity.KEY_HA_FILTER)) {
                         String fl = xsp.getString(MainActivity.KEY_HA_FILTER, "");
                         if (fl != null) sHaFilter = fl;
-                    }
-                    if (xsp.contains(MainActivity.KEY_ZEPP_APP_TOKEN)) {
-                        String zt = xsp.getString(MainActivity.KEY_ZEPP_APP_TOKEN, "");
-                        if (zt != null && !zt.isEmpty()) sZeppAppToken = zt;
-                    }
-                    if (xsp.contains(MainActivity.KEY_ZEPP_USER_ID)) {
-                        String zu = xsp.getString(MainActivity.KEY_ZEPP_USER_ID, "");
-                        if (zu != null && !zu.isEmpty()) sZeppUserId = zu;
-                    }
-                    if (xsp.contains(MainActivity.KEY_ZEPP_API_HOST)) {
-                        String zh = xsp.getString(MainActivity.KEY_ZEPP_API_HOST, "");
-                        if (zh != null && !zh.isEmpty()) sZeppApiHost = zh;
                     }
                     if (xsp.contains(MainActivity.KEY_CUSTOM_APP_NAMES)) {
                         String cn = xsp.getString(MainActivity.KEY_CUSTOM_APP_NAMES, "");
@@ -514,11 +579,9 @@ public class NotifyWeatherHook {
                     Class<?> ux7Class = resolveTargetClass(cl, sAutoTargets != null ? sAutoTargets.agpsTimeHelperClass : null, "yx7", "ux7");
                     if (ux7Class != null && hasMethod(ux7Class, "e", Context.class, String.class)) {
                         long notifyAgpsTime = (Long) HookBridge.callStaticMethod(ux7Class, "e", appCtx, NOTIFY_AGPS_TIME_KEY);
-                        if (notifyAgpsTime > sAgpsLastUpdateMs) {
+                        if (sAgpsLastUpdateMs == 0L && notifyAgpsTime > 0L && TRANSFERS.current() == 0L) {
                             sAgpsLastUpdateMs = notifyAgpsTime;
-                            if (sAgpsExpireMs <= 0L) {
-                                sAgpsExpireMs = notifyAgpsTime + 7L * 24L * 3600L * 1000L;
-                            }
+                            sAgpsExpireMs = 0L; // A legacy timestamp alone cannot establish orbital validity.
                         }
                     }
                 } catch (Throwable ignored) {
@@ -539,6 +602,19 @@ public class NotifyWeatherHook {
                 ed.putBoolean(PREF_MOD_VOIP_CALL, sEnableVoipCallFix);
                 ed.putBoolean(PREF_MOD_HA_BRIDGE, sEnableHaBridge);
                 ed.putBoolean(PREF_MOD_WHOSCALL, sEnableWhoscallBridge);
+                ed.putBoolean(PREF_MOD_FW_UPDATE_CHECK, sEnableFwUpdateCheck);
+                if (sFwLastCheckMs > 0L) {
+                    ed.putLong(PREF_FW_LAST_CHECK_MS, sFwLastCheckMs);
+                    ed.putString(PREF_FW_LATEST_VER, sFwLatestVersion != null ? sFwLatestVersion : "");
+                    ed.putBoolean(PREF_FW_HAS_UPDATE, sFwHasUpdate);
+                    ed.putString(PREF_FW_CHANGELOG, sFwChangeLog != null ? sFwChangeLog : "");
+                    ed.putLong(PREF_FW_TOTAL_BYTES, sFwTotalBytes);
+                    ed.putString(PREF_FW_CHECKED_FOR_VER, sFwCheckedForVer != null ? sFwCheckedForVer : "");
+                    ed.putString(PREF_FW_FILE_NAME, sFwFileName != null ? sFwFileName : "");
+                }
+                if (sFwLastNotifiedVer != null && !sFwLastNotifiedVer.isEmpty()) {
+                    ed.putString(PREF_FW_LAST_NOTIFIED_VER, sFwLastNotifiedVer);
+                }
                 ed.putString(PREF_MOD_HA_URL, sHaUrl != null ? sHaUrl : "");
                 ed.putString(PREF_MOD_HA_TOKEN, sHaToken != null ? sHaToken : "");
                 ed.putString(PREF_MOD_HA_FILTER, sHaFilter != null ? sHaFilter : "");
@@ -548,7 +624,7 @@ public class NotifyWeatherHook {
                 ed.putString(PREF_MOD_CUSTOM_APP_NAMES, sCustomAppNames != null ? sCustomAppNames : "");
                 ed.putInt(PREF_MOD_AGPS_FORMAT, sAgpsFormatMode);
                 if (sAgpsLastUpdateMs > 0L) ed.putLong(PREF_AGPS_LAST_UPDATE_MS, sAgpsLastUpdateMs);
-                if (sAgpsExpireMs > 0L) ed.putLong(PREF_AGPS_EXPIRE_MS, sAgpsExpireMs);
+                if (sAgpsLastUpdateMs > 0L) ed.putLong(PREF_AGPS_EXPIRE_MS, sAgpsExpireMs);
                 ed.apply();
             }
         } catch (Throwable ignored) {
@@ -576,10 +652,95 @@ public class NotifyWeatherHook {
             }
             report.putExtra(MainActivity.KEY_AGPS_LAST_UPDATE, sAgpsLastUpdateMs);
             report.putExtra(MainActivity.KEY_AGPS_EXPIRE, sAgpsExpireMs);
+            ZeppFirmwareChecker.WatchInfo wi = ZeppFirmwareChecker.readWatchInfoFromNotify(ctx, sNotifyClassLoader);
+            if (wi != null) {
+                if (!wi.firmwareVersion.isEmpty()) report.putExtra(MainActivity.KEY_WATCH_FW_VERSION, wi.firmwareVersion);
+                if (!wi.hardwareVersion.isEmpty()) report.putExtra(MainActivity.KEY_WATCH_HW_VERSION, wi.hardwareVersion);
+                report.putExtra(MainActivity.KEY_WATCH_DEVICE_SOURCE, wi.deviceSource);
+                report.putExtra(MainActivity.KEY_WATCH_PRODUCT_ID, wi.productId);
+                report.putExtra(MainActivity.KEY_WATCH_PRODUCT_VERSION, wi.productVersion);
+            }
+            if (sFwLastCheckMs > 0L) {
+                report.putExtra(MainActivity.KEY_FW_LAST_CHECK_MS, sFwLastCheckMs);
+                report.putExtra(MainActivity.KEY_FW_LATEST_VERSION, sFwLatestVersion != null ? sFwLatestVersion : "");
+                report.putExtra(MainActivity.KEY_FW_HAS_UPDATE, sFwHasUpdate);
+                report.putExtra(MainActivity.KEY_FW_CHANGELOG, sFwChangeLog != null ? sFwChangeLog : "");
+                report.putExtra(MainActivity.KEY_FW_TOTAL_BYTES, sFwTotalBytes);
+                report.putExtra(MainActivity.KEY_FW_CHECKED_FOR_VER, sFwCheckedForVer != null ? sFwCheckedForVer : "");
+                report.putExtra(MainActivity.KEY_FW_FILE_NAME, sFwFileName != null ? sFwFileName : "");
+            }
             if (progressMsg != null) {
                 report.putExtra("agps_progress_msg", progressMsg);
             }
-            ctx.sendBroadcast(report);
+            BridgeIpc.sendReport(ctx, report);
+            maybeRunPeriodicFirmwareCheck(ctx, sNotifyClassLoader);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void maybeRunPeriodicFirmwareCheck(final Context ctx, final ClassLoader cl) {
+        if (ctx == null || !sEnableFwUpdateCheck) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                String proc = android.app.Application.getProcessName();
+                if (proc != null && !proc.equals(TARGET_PACKAGE) && !proc.endsWith(":NotifyService")) {
+                    return;
+                }
+            }
+            SharedPreferences sp = getNotifySharedPrefs(cl);
+            long persistedLast = sp != null ? sp.getLong(PREF_FW_LAST_CHECK_MS, sFwLastCheckMs) : sFwLastCheckMs;
+            if (persistedLast > sFwLastCheckMs) sFwLastCheckMs = persistedLast;
+
+            final ZeppFirmwareChecker.WatchInfo watch = ZeppFirmwareChecker.readWatchInfoFromNotify(ctx, cl);
+            long now = System.currentTimeMillis();
+            if (watch == null || !ZeppFirmwareChecker.shouldRunPeriodicCheck(
+                    sEnableFwUpdateCheck, sFwLastCheckMs, now, watch.firmwareVersion)) {
+                return;
+            }
+            if (!sFwCheckInFlight.compareAndSet(false, true)) return;
+
+            final Context appCtx = ctx.getApplicationContext();
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        ZeppFirmwareChecker.UpdateResult res = ZeppFirmwareChecker.checkForUpdate(
+                                watch, sZeppAppToken, sZeppUserId, sZeppApiHost);
+                        if (!res.ok) {
+                            logInfo("[FwCheck] Periodic check failed: " + res.errorMessage);
+                            return;
+                        }
+                        sFwLastCheckMs = res.checkedAtMs;
+                        sFwLatestVersion = res.hasUpdate ? res.latestVersion : res.currentVersion;
+                        sFwHasUpdate = res.hasUpdate;
+                        sFwChangeLog = res.changeLog.length() > 4000
+                                ? res.changeLog.substring(0, 4000)
+                                : res.changeLog;
+                        sFwTotalBytes = res.totalBytes;
+                        sFwCheckedForVer = res.currentVersion;
+                        sFwFileName = res.primaryFileName;
+
+                        boolean shouldNotify = res.hasUpdate
+                                && !res.latestVersion.isEmpty()
+                                && !res.latestVersion.equals(sFwLastNotifiedVer);
+                        if (shouldNotify) {
+                            sFwLastNotifiedVer = res.latestVersion;
+                        }
+                        saveModuleConfigToNotifyPrefs(cl);
+                        logInfo("[FwCheck] Periodic check OK: current=" + res.currentVersion
+                                + ", latest=" + sFwLatestVersion + ", hasUpdate=" + res.hasUpdate
+                                + ", bytes=" + res.totalBytes + ", host=" + res.apiHostUsed);
+                        if (shouldNotify) {
+                            ZeppFirmwareChecker.postUpdateNotification(appCtx, res);
+                        }
+                        broadcastStatusToModuleApp(appCtx, null);
+                    } catch (Throwable t) {
+                        logError("[FwCheck] Periodic check exception", t);
+                    } finally {
+                        sFwCheckInFlight.set(false);
+                    }
+                }
+            }, "Balance2Fix-FwCheck").start();
         } catch (Throwable ignored) {
         }
     }
@@ -595,12 +756,23 @@ public class NotifyWeatherHook {
                             Context ctx = ((Context) param.thisObject).getApplicationContext();
                             if (ctx != null) {
                                 sAppContext = ctx;
+                                sNotifyClassLoader = cl;
                                 loadModuleConfigFromPrefs(ctx, cl);
                                 registerConfigReceiverIfNeeded(ctx, cl);
                                 registerDebugReceiverIfNeeded(ctx, cl);
                                 registerVoipAudioAndHfpMonitorIfNeeded(ctx, cl);
+                                SwitchReceiver.listen(ctx);
                                 WhoscallCallerIdBridge.registerNotifyReceiver(ctx);
                                 loadRealLocationFromPrefs(cl);
+                                try {
+                                    new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            maybeRunPeriodicFirmwareCheck(sAppContext, cl);
+                                        }
+                                    }, 45000L);
+                                } catch (Throwable ignored) {
+                                }
                             }
                         }
                     }
@@ -609,6 +781,16 @@ public class NotifyWeatherHook {
         } catch (Throwable t) {
             logError("hookApplicationContext failed", t);
         }
+    }
+
+    static boolean isInternalAction(String action) {
+        return ACTION_AGPS_INTERNAL_PROGRESS.equals(action) || BridgeIpc.INTERNAL_AGPS.equals(action)
+                || ACTION_PAIR_UNLOCK_CHAR.equals(action) || ACTION_DUMP_GATT.equals(action);
+    }
+
+    private static void acknowledge(Intent intent) {
+        android.os.ResultReceiver reply = intent.getParcelableExtra("receipt");
+        if (reply != null) reply.send(1, null);
     }
 
     private static synchronized void registerConfigReceiverIfNeeded(final Context ctx, final ClassLoader cl) {
@@ -621,12 +803,13 @@ public class NotifyWeatherHook {
                     String action = intent.getAction();
                     if (MainActivity.ACTION_UPDATE_CONFIG.equals(action)) {
                         sEnableWeatherFix = intent.getBooleanExtra(MainActivity.KEY_WEATHER_FIX, sEnableWeatherFix);
+                        if (!sEnableWeatherFix) sHourly = null;
                         sEnableAgpsFix = intent.getBooleanExtra(MainActivity.KEY_AGPS_FIX, sEnableAgpsFix);
                         sEnableBtUnlock = intent.getBooleanExtra(MainActivity.KEY_BT_UNLOCK, sEnableBtUnlock);
                         sEnableVoipCallFix = intent.getBooleanExtra(MainActivity.KEY_VOIP_CALL_FIX, sEnableVoipCallFix);
                         sEnableHaBridge = intent.getBooleanExtra(MainActivity.KEY_HA_BRIDGE_FIX, sEnableHaBridge);
                         sEnableWhoscallBridge = intent.getBooleanExtra(MainActivity.KEY_WHOSCALL_BRIDGE, sEnableWhoscallBridge);
-                        WhoscallCallerIdBridge.setEnabled(sEnableWhoscallBridge);
+                        sEnableFwUpdateCheck = intent.getBooleanExtra(MainActivity.KEY_FW_UPDATE_CHECK, sEnableFwUpdateCheck);
                         if (intent.hasExtra(MainActivity.KEY_HA_URL)) {
                             String u = intent.getStringExtra(MainActivity.KEY_HA_URL);
                             sHaUrl = u != null ? u.trim() : "";
@@ -656,7 +839,7 @@ public class NotifyWeatherHook {
                             sCustomAppNames = cn != null ? cn : "";
                         }
                         ZeppAppMetadataManager.updateConfig(sZeppAppToken, sZeppUserId, sZeppApiHost, sCustomAppNames);
-            WhoscallCallerIdBridge.setEnabled(sEnableWhoscallBridge);
+                        WhoscallCallerIdBridge.setEnabled(sEnableWhoscallBridge);
                         if (intent.hasExtra(MainActivity.KEY_AGPS_FORMAT)) {
                             int reqMode = normalizeAgpsMode(intent.getIntExtra(MainActivity.KEY_AGPS_FORMAT, sAgpsFormatMode));
                             if (sWatchAgpsCapMask != 0L
@@ -668,6 +851,7 @@ public class NotifyWeatherHook {
                             sAgpsFormatMode = reqMode;
                         }
                         saveModuleConfigToNotifyPrefs(cl);
+                        acknowledge(intent);
                         logInfo("[ConfigSync] Updated switches -> weather=" + sEnableWeatherFix
                                 + ", agps=" + sEnableAgpsFix + ", btUnlock=" + sEnableBtUnlock
                                 + ", voip=" + sEnableVoipCallFix + ", haBridge=" + sEnableHaBridge
@@ -701,7 +885,7 @@ public class NotifyWeatherHook {
                         long upd = intent.getLongExtra(PREF_AGPS_LAST_UPDATE_MS, 0L);
                         long exp = intent.getLongExtra(PREF_AGPS_EXPIRE_MS, 0L);
                         if (upd > 0L) sAgpsLastUpdateMs = upd;
-                        if (exp > 0L) sAgpsExpireMs = exp;
+                        if (upd > 0L || exp > 0L) sAgpsExpireMs = exp;
                         final int pct = intent.getIntExtra("pct", -1);
                         final String msg = intent.getStringExtra("msg");
                         final boolean done = intent.getBooleanExtra("done", false);
@@ -716,12 +900,8 @@ public class NotifyWeatherHook {
             filter.addAction(MainActivity.ACTION_REQUEST_STATUS);
             filter.addAction(MainActivity.ACTION_IMPORT_APP_META_BUNDLE);
             filter.addAction("com.amazfit.balance2fix.OPEN_BAND_SETTINGS");
-            filter.addAction(ACTION_AGPS_INTERNAL_PROGRESS);
-            if (Build.VERSION.SDK_INT >= 33) {
-                ctx.registerReceiver(configReceiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                ctx.registerReceiver(configReceiver, filter);
-            }
+            BridgeIpc.register(ctx, configReceiver, filter, BridgeIpc.COMMAND);
+            BridgeIpc.registerInternal(ctx, configReceiver, new IntentFilter(ACTION_AGPS_INTERNAL_PROGRESS));
             sConfigReceiverRegistered = true;
             broadcastStatusToModuleApp(ctx, null);
         } catch (Throwable t) {
@@ -757,14 +937,14 @@ public class NotifyWeatherHook {
                         queryWatchAgpsConfigOnEndpoint0A(cl);
                         return;
                     }
-                    if (MainActivity.ACTION_ONE_CLICK_AGPS.equals(action)) {
+                    if (MainActivity.ACTION_ONE_CLICK_AGPS.equals(action) || BridgeIpc.INTERNAL_AGPS.equals(action)) {
+                        acknowledge(intent);
                         final int mode = normalizeAgpsMode(intent.getIntExtra(MainActivity.KEY_AGPS_FORMAT, sAgpsFormatMode));
-                        sAgpsFormatMode = mode;
-                        saveModuleConfigToNotifyPrefs(cl);
                         new Thread(() -> runOneClickAgpsUpdateInService(ctx, cl, mode), "Balance2Fix-OneClickAgps").start();
                         return;
                     }
                     if (MainActivity.ACTION_INSTALL_ZPK.equals(action)) {
+                        acknowledge(intent);
                         final byte[] devZipBytes = intent.getByteArrayExtra("zpk_device_zip_bytes");
                         final String appLabel = intent.getStringExtra("zpk_app_label");
                         new Thread(() -> runOfficialZeppDfuV5ZpkInstall(ctx, cl, devZipBytes, appLabel), "Balance2Fix-ZeppDfuV5").start();
@@ -829,16 +1009,14 @@ public class NotifyWeatherHook {
             };
             IntentFilter filter = new IntentFilter();
             filter.addAction(ACTION_TRIGGER_SYNC);
-            filter.addAction(ACTION_DUMP_GATT);
-            filter.addAction(ACTION_PAIR_UNLOCK_CHAR);
             filter.addAction("com.amazfit.balance2fix.QUERY_AGPS_0A");
             filter.addAction(MainActivity.ACTION_ONE_CLICK_AGPS);
             filter.addAction(MainActivity.ACTION_INSTALL_ZPK);
-            if (Build.VERSION.SDK_INT >= 33) {
-                ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                ctx.registerReceiver(receiver, filter);
-            }
+            BridgeIpc.register(ctx, receiver, filter, BridgeIpc.COMMAND);
+            IntentFilter internal = new IntentFilter(BridgeIpc.INTERNAL_AGPS);
+            internal.addAction(ACTION_DUMP_GATT);
+            internal.addAction(ACTION_PAIR_UNLOCK_CHAR);
+            BridgeIpc.registerInternal(ctx, receiver, internal);
             sDebugReceiverRegistered = true;
             logInfo("Registered service broadcast receiver for SYNC, GATT, UNLOCK & ONE_CLICK_AGPS");
         } catch (Throwable t) {
@@ -863,23 +1041,8 @@ public class NotifyWeatherHook {
                             try {
                                 JSONObject obj = (JSONObject) param.args[0];
                                 if (obj != null) {
-                                    String loc = obj.optString("location", "").trim();
-                                    if (!loc.isEmpty()) {
-                                        sRealCityName = loc;
-                                    }
-                                    if (obj.has("latitude") && !obj.isNull("latitude")) {
-                                        double lat = obj.optDouble("latitude", 0.0);
-                                        if (Math.abs(lat) > 0.001) sRealLatitude = lat;
-                                    }
-                                    if (obj.has("longitude") && !obj.isNull("longitude")) {
-                                        double lon = obj.optDouble("longitude", 0.0);
-                                        if (Math.abs(lon) > 0.001) sRealLongitude = lon;
-                                    }
-                                    logInfo("[GenericWeatherReceiver.h] Parsed external weather JSON -> location='"
-                                            + sRealCityName + "', lat=" + sRealLatitude + ", lon=" + sRealLongitude);
-                                    if (sAppContext != null && sRealCityName != null && !sRealCityName.isEmpty()) {
-                                        saveRealLocationToPrefs(sAppContext, cl, sRealCityName, sRealLatitude, sRealLongitude);
-                                    }
+                                    captureWeatherLocation(obj);
+                                    saveRealLocationToPrefs(sAppContext, cl, sLocation);
                                 }
                             } catch (Throwable t) {
                                 logError("Failed in GenericWeatherReceiver.h hook", t);
@@ -905,21 +1068,7 @@ public class NotifyWeatherHook {
                         if (weatherJson != null && !weatherJson.isEmpty()) {
                             try {
                                 JSONObject obj = new JSONObject(weatherJson);
-                                if (obj.has("location") && !obj.isNull("location")) {
-                                    String loc = obj.optString("location", "").trim();
-                                    if (!loc.isEmpty()) {
-                                        sRealCityName = loc;
-                                        logInfo("[GenericWeatherReceiver] Captured external location name: " + sRealCityName);
-                                    }
-                                }
-                                if (obj.has("latitude") && !obj.isNull("latitude")) {
-                                    double lat = obj.getDouble("latitude");
-                                    if (Math.abs(lat) > 0.001) sRealLatitude = lat;
-                                }
-                                if (obj.has("longitude") && !obj.isNull("longitude")) {
-                                    double lon = obj.getDouble("longitude");
-                                    if (Math.abs(lon) > 0.001) sRealLongitude = lon;
-                                }
+                                captureWeatherLocation(obj);
                             } catch (Throwable t) {
                                 logError("Failed parsing WeatherJson in GenericWeatherReceiver", t);
                             }
@@ -930,8 +1079,8 @@ public class NotifyWeatherHook {
                     protected void afterHookedMethod(MethodHookParam param) {
                         if (!isWeatherFixEnabled(cl)) return;
                         Context ctx = (Context) param.args[0];
-                        if (ctx != null && sRealCityName != null && !sRealCityName.isEmpty()) {
-                            saveRealLocationToPrefs(ctx, cl, sRealCityName, sRealLatitude, sRealLongitude);
+                        if (ctx != null && sLocation.city != null) {
+                            saveRealLocationToPrefs(ctx, cl, sLocation);
                             if (isAgpsFixEnabled(cl)) {
                                 triggerAgpsUpdate(ctx, cl, false);
                             }
@@ -954,43 +1103,12 @@ public class NotifyWeatherHook {
                     HookBridge.findAndHookMethod(userPrefsClass, setWeatherMethod, weatherDataClass, new HookBridge.MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
+                            if (!isWeatherFixEnabled(cl)) return;
                             Object weatherData = param.args[0];
                             if (weatherData == null) return;
                             try {
-                                String lonField = resolveWeatherLonField(weatherData.getClass());
-                                String hourlyField = resolveWeatherHourlyField(weatherData.getClass());
-                                String inCity = (String) HookBridge.getObjectField(weatherData, "i");
-                                double inLat = HookBridge.getDoubleField(weatherData, "q");
-                                double inLon = HookBridge.getDoubleField(weatherData, lonField);
-                                if (inCity != null && !inCity.trim().isEmpty()
-                                        && !"Hengke Village".equalsIgnoreCase(inCity.trim())) {
-                                    sRealCityName = inCity.trim();
-                                    if (Math.abs(inLat) > 0.001 || Math.abs(inLon) > 0.001) {
-                                        sRealLatitude = inLat;
-                                        sRealLongitude = inLon;
-                                    }
-                                    saveRealLocationToPrefs(sAppContext, cl, sRealCityName, sRealLatitude, sRealLongitude);
-                                    logInfo("[UserPreferences." + setWeatherMethod + "] Extracted fresh weather location: city='" + sRealCityName
-                                            + "', lat=" + sRealLatitude + ", lon=" + sRealLongitude);
-                                } else {
-                                    String realCity = getRealCityName(cl);
-                                    if (realCity != null && !realCity.isEmpty()) {
-                                        HookBridge.setObjectField(weatherData, "i", realCity);
-                                    }
-                                    if (sRealLatitude != null && sRealLongitude != null) {
-                                        HookBridge.setDoubleField(weatherData, "q", sRealLatitude);
-                                        HookBridge.setDoubleField(weatherData, lonField, sRealLongitude);
-                                    }
-                                }
-                                ArrayList<?> hourlyList = hourlyField != null
-                                        ? (ArrayList<?>) HookBridge.getObjectField(weatherData, hourlyField) : null;
-                                if (hourlyList != null && !hourlyList.isEmpty()) {
-                                    sCachedHourlyForecastList = new ArrayList<>(hourlyList);
-                                    logInfo("[UserPreferences." + setWeatherMethod + "] Cached " + sCachedHourlyForecastList.size() + " hourly forecast entries");
-                                } else if (hourlyField != null && sCachedHourlyForecastList != null && !sCachedHourlyForecastList.isEmpty()) {
-                                    HookBridge.setObjectField(weatherData, hourlyField, new ArrayList<>(sCachedHourlyForecastList));
-                                    logInfo("[UserPreferences." + setWeatherMethod + "] Restored " + sCachedHourlyForecastList.size() + " hourly forecast entries into empty " + hourlyField);
-                                }
+                                applyWeatherLocation(weatherData, cl, true);
+                                syncHourly(weatherData, true);
                                 sanitizeWeatherDataFeelsLike(weatherData);
                             } catch (Throwable t) {
                                 logError("Error in UserPreferences." + setWeatherMethod + " hook", t);
@@ -1003,37 +1121,12 @@ public class NotifyWeatherHook {
                     HookBridge.findAndHookMethod(userPrefsClass, getWeatherMethod, new HookBridge.MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
+                            if (!isWeatherFixEnabled(cl)) return;
                             Object weatherData = param.getResult();
                             if (weatherData == null) return;
                             try {
-                                String lonField = resolveWeatherLonField(weatherData.getClass());
-                                String hourlyField = resolveWeatherHourlyField(weatherData.getClass());
-                                String inCity = (String) HookBridge.getObjectField(weatherData, "i");
-                                double inLat = HookBridge.getDoubleField(weatherData, "q");
-                                double inLon = HookBridge.getDoubleField(weatherData, lonField);
-                                if (inCity != null && !inCity.trim().isEmpty()
-                                        && !"Hengke Village".equalsIgnoreCase(inCity.trim())) {
-                                    sRealCityName = inCity.trim();
-                                    if (Math.abs(inLat) > 0.001 || Math.abs(inLon) > 0.001) {
-                                        sRealLatitude = inLat;
-                                        sRealLongitude = inLon;
-                                    }
-                                } else {
-                                    String realCity = getRealCityName(cl);
-                                    if (realCity != null && !realCity.isEmpty()) {
-                                        HookBridge.setObjectField(weatherData, "i", realCity);
-                                    }
-                                    if (sRealLatitude != null && sRealLongitude != null) {
-                                        HookBridge.setDoubleField(weatherData, "q", sRealLatitude);
-                                        HookBridge.setDoubleField(weatherData, lonField, sRealLongitude);
-                                    }
-                                }
-                                ArrayList<?> hourlyList = hourlyField != null
-                                        ? (ArrayList<?>) HookBridge.getObjectField(weatherData, hourlyField) : null;
-                                if ((hourlyList == null || hourlyList.isEmpty()) && hourlyField != null
-                                        && sCachedHourlyForecastList != null && !sCachedHourlyForecastList.isEmpty()) {
-                                    HookBridge.setObjectField(weatherData, hourlyField, new ArrayList<>(sCachedHourlyForecastList));
-                                }
+                                applyWeatherLocation(weatherData, cl, false);
+                                syncHourly(weatherData, false);
                                 sanitizeWeatherDataFeelsLike(weatherData);
                             } catch (Throwable ignored) {
                             }
@@ -1077,7 +1170,7 @@ public class NotifyWeatherHook {
                         HookBridge.findAndHookMethod(syncCand, needSyncMethod, userPrefsClass, new HookBridge.MethodHook() {
                             @Override
                             protected void beforeHookedMethod(MethodHookParam param) {
-                                param.setResult(false);
+                                if (isWeatherFixEnabled(cl)) param.setResult(false);
                             }
                         });
                     }
@@ -1092,10 +1185,10 @@ public class NotifyWeatherHook {
                                     sAppContext = ctx.getApplicationContext();
                                     registerDebugReceiverIfNeeded(sAppContext, cl);
                                 }
-                                loadRealLocationFromPrefs(cl);
+                                if (isWeatherFixEnabled(cl)) loadRealLocationFromPrefs(cl);
                                 logInfo("[WeatherSync." + mSync + "] Starting weather sync"
                                         + (hasForceArg ? (" (force=" + param.args[1] + ")") : "")
-                                        + ", realCity=" + sRealCityName + ", lat=" + sRealLatitude + ", lon=" + sRealLongitude);
+                                        + ", realCity=" + sLocation.city + ", lat=" + sLocation.lat + ", lon=" + sLocation.lon);
                                 if (ctx != null) {
                                     triggerAgpsUpdate(ctx, cl, false);
                                 }
@@ -1436,9 +1529,10 @@ public class NotifyWeatherHook {
 
                         // Fields of Lll5 / Lnl5:
                         // a = locationKey, b = longitude, c = latitude, d = affiliation, e = name
+                        if (coords == null) return;
                         HookBridge.setObjectField(placeObj, "a", activeKey);
-                        String latStr = coords != null ? String.format(Locale.US, "%.6f", coords[0]) : "25.038689";
-                        String lonStr = coords != null ? String.format(Locale.US, "%.6f", coords[1]) : "121.566210";
+                        String latStr = String.format(Locale.US, "%.6f", coords[0]);
+                        String lonStr = String.format(Locale.US, "%.6f", coords[1]);
                         if (activeKey.endsWith(",auto")) {
                             String[] parts = activeKey.split(",");
                             if (parts.length >= 2) {
@@ -1781,7 +1875,6 @@ public class NotifyWeatherHook {
             logInfo("[SingleCitySync] Skipping Endpoint 14 BLE commands because Watch HTTP Proxy (Lev5) is active or recently transferred");
             return true;
         }
-        sIsCustomSyncRunning = true;
         try {
             loadRealLocationFromPrefs(cl);
 
@@ -1816,15 +1909,16 @@ public class NotifyWeatherHook {
                 }
             }
             if (rawCity == null || rawCity.trim().isEmpty()) {
-                rawCity = "Taipei";
+                return false;
             }
+            double[] coords = getRealCoordinates(cl, prefs);
+            if (coords == null || bleMgr == null) return false;
             String cityName = rawCity.trim();
             if (cityName.length() > 16) {
                 cityName = cityName.substring(0, 16);
             }
-            sRealCityName = cityName;
 
-            logInfo("=== [SingleCitySync] START === targetCity='" + cityName + "', realLat=" + sRealLatitude + ", realLon=" + sRealLongitude);
+            logInfo("=== [SingleCitySync] START === targetCity='" + cityName + "', realLat=" + sLocation.lat + ", realLon=" + sLocation.lon);
 
             // 1. Query Protocol (0x01), Current Settings (0x0B), and Saved Cities (0x05)
             Object proto = HookBridge.callMethod(ep14Instance, sQueryProtocolMethodName);
@@ -1841,6 +1935,9 @@ public class NotifyWeatherHook {
             String initBName = getCityName(initB);
             String initCId = getCityId(initC);
 
+            Class<?> fc2Class = resolveTargetClass(cl, sAutoTargets != null ? sAutoTargets.bleRawSenderClass : null, "ac2", "gc2", "fc2", "cc2");
+            if (fc2Class == null) return false;
+
             // 2. Purge any manual/saved cities in 0x05 ONLY if 0x05 is non-empty (keep BLE traffic minimal!)
             if (initCities != null && !initCities.isEmpty()) {
                 for (Object cObj : initCities) {
@@ -1855,7 +1952,6 @@ public class NotifyWeatherHook {
             // Zepp App skips 0x09 city sync and instead pushes phone GPS coordinates scaled by 3,000,000
             // to Endpoint 49 (VirtualSensorModule, cmd 0x03). This updates watch slot b (currentLocatedCity)
             // and triggers the watch to fetch /weather/v6/<lang>/<lat>/<lon>?datasets=...,place,...
-            double[] coords = getRealCoordinates(cl, prefs);
             int latInt = (int) Math.round(coords[0] * 3000000.0);
             int lonInt = (int) Math.round(coords[1] * 3000000.0);
             String targetAutoId = String.format(Locale.US, "%.6f,%.6f,auto", latInt / 3000000.0, lonInt / 3000000.0);
@@ -1863,7 +1959,6 @@ public class NotifyWeatherHook {
                     || (initBId != null && !targetAutoId.equals(initBId)));
             sActiveWatchLocationKey = targetAutoId;
 
-            Class<?> fc2Class = resolveTargetClass(cl, sAutoTargets != null ? sAutoTargets.bleRawSenderClass : null, "ac2", "gc2", "fc2", "cc2");
             String rawSendMethod = (sAutoTargets != null && sAutoTargets.bleRawSenderMethod != null) ? sAutoTargets.bleRawSenderMethod : "g";
             if (bleMgr != null && fc2Class != null) {
                 try {
@@ -1895,6 +1990,7 @@ public class NotifyWeatherHook {
                     byte[] vsPayload = vsBuf.array();
 
                     Object vsRes = HookBridge.callStaticMethod(fc2Class, rawSendMethod, bleMgr, 49, null, vsPayload, false);
+                    if (Boolean.FALSE.equals(vsRes)) return false;
                     logInfo("[SingleCitySync] Sent Endpoint 49 (VirtualSensor) GNSS location packet (forceRefresh="
                             + needForcePlaceRefresh + ") -> latInt=" + latInt
                             + ", lonInt=" + lonInt + ", targetAutoId='" + targetAutoId + "', res=" + vsRes);
@@ -1916,6 +2012,7 @@ public class NotifyWeatherHook {
                     }
                 } catch (Throwable t) {
                     logError("[SingleCitySync] Endpoint 49 VirtualSensor GNSS send failed", t);
+                    return false;
                 }
             }
 
@@ -1927,6 +2024,7 @@ public class NotifyWeatherHook {
                     Object targetGnss = newCityInstance(chosenKey, cityName);
                     boolean r06 = invokeWriteSettings(ep14Instance, newSettingsInstance(null, targetGnss, targetGnss));
                     boolean r04 = invokeWriteSettings(ep14Instance, newSettingsInstance(null, null, targetGnss));
+                    if (!r06 || !r04) return false;
                     logInfo("[SingleCitySync] Updated GNSS/defaultCity (0x09) -> id='" + chosenKey + "', name='" + cityName
                             + "' (09_06=" + r06 + ", 09_04=" + r04 + ")");
                 } else {
@@ -1939,13 +2037,32 @@ public class NotifyWeatherHook {
                 Object targetNotify = newCityInstance("notify", cityName);
                 boolean r07 = (Boolean) HookBridge.callMethod(ep14Instance, "s", targetNotify, true);
                 boolean r04 = invokeWriteSettings(ep14Instance, newSettingsInstance(null, null, targetNotify));
+                if (!r07 || !r04) return false;
                 logInfo("[SingleCitySync] Provisioned single 'notify' city '" + cityName + "' -> 07_add=" + r07 + ", 09_04=" + r04);
             }
 
             sActiveWatchLocationKey = chosenKey;
             logInfo("[SingleCitySync] Active Watch LocationKey set to: '" + sActiveWatchLocationKey + "'");
 
-            // 3. Update settings hash & GNSS cache in modelXHelper.a so Notify knows city sync succeeded
+            // 3. Send [0x12, 0x00] on Endpoint 1 to trigger immediate watch HTTP proxy weather fetch (/weather/v6/all)
+            if (!isHttpProxyBusyOrRecent(5000L)) {
+                try {
+                    if (bleMgr != null && fc2Class != null) {
+                        Object res = HookBridge.callStaticMethod(fc2Class, rawSendMethod, bleMgr, 1, null, new byte[]{0x12, 0x00}, false);
+                        if (Boolean.FALSE.equals(res)) return false;
+                        logInfo("[SingleCitySync] Sent [0x12, 0x00] on Endpoint 1 (bleMgr=" + bleMgr.getClass().getSimpleName() + ") -> " + res);
+                    } else {
+                        return false;
+                    }
+                } catch (Throwable t) {
+                    logError("Failed sending [0x12, 0x00] trigger on Endpoint 1", t);
+                    return false;
+                }
+            } else {
+                logInfo("[SingleCitySync] Skipping [0x12, 0x00] trigger because Watch HTTP Proxy is already active");
+            }
+
+            // 4. Update settings hash & GNSS cache in modelXHelper.a so Notify knows city sync succeeded
             if (prefs != null) {
                 try {
                     Class<?> modelXHelperClass = findClassSafe(cl,
@@ -1967,22 +2084,6 @@ public class NotifyWeatherHook {
                 }
             }
 
-            // 4. Send [0x12, 0x00] on Endpoint 1 to trigger immediate watch HTTP proxy weather fetch (/weather/v6/all)
-            if (!isHttpProxyBusyOrRecent(5000L)) {
-                try {
-                    if (bleMgr != null && fc2Class != null) {
-                        Object res = HookBridge.callStaticMethod(fc2Class, rawSendMethod, bleMgr, 1, null, new byte[]{0x12, 0x00}, false);
-                        logInfo("[SingleCitySync] Sent [0x12, 0x00] on Endpoint 1 (bleMgr=" + bleMgr.getClass().getSimpleName() + ") -> " + res);
-                    } else {
-                        logError("[SingleCitySync] Cannot send [0x12, 0x00]: bleMgr=" + bleMgr + ", fc2Class=" + fc2Class, null);
-                    }
-                } catch (Throwable t) {
-                    logError("Failed sending [0x12, 0x00] trigger on Endpoint 1", t);
-                }
-            } else {
-                logInfo("[SingleCitySync] Skipping [0x12, 0x00] trigger because Watch HTTP Proxy is already active");
-            }
-
             final Object ep14Ref = ep14Instance;
             new Thread(() -> {
                 try {
@@ -2000,8 +2101,6 @@ public class NotifyWeatherHook {
         } catch (Throwable t) {
             logError("performSingleCityWeatherSync failed", t);
             return false;
-        } finally {
-            sIsCustomSyncRunning = false;
         }
     }
 
@@ -2168,12 +2267,7 @@ public class NotifyWeatherHook {
                             Object weatherData = param.args[1];
                             if (weatherData == null) return;
                             try {
-                                ArrayList<?> hourlyList = (ArrayList<?>) HookBridge.getObjectField(weatherData, "A");
-                                if ((hourlyList == null || hourlyList.isEmpty()) && sCachedHourlyForecastList != null && !sCachedHourlyForecastList.isEmpty()) {
-                                    HookBridge.setObjectField(weatherData, "A", new ArrayList<>(sCachedHourlyForecastList));
-                                    logInfo("[" + builderClass.getSimpleName() + "." + hm + "] Restored "
-                                            + sCachedHourlyForecastList.size() + " cached hourly forecast entries before building JSON");
-                                }
+                                syncHourly(weatherData, false);
                                 sanitizeWeatherDataFeelsLike(weatherData);
                             } catch (Throwable ignored) {
                             }
@@ -2270,11 +2364,12 @@ public class NotifyWeatherHook {
                 cityName = callUserPrefsCity(userPrefs);
             }
             if (cityName == null || cityName.trim().isEmpty()) {
-                cityName = "Taipei";
+                return null;
             }
             double[] coords = getRealCoordinates(cl, userPrefs);
-            double lat = coords != null ? coords[0] : 25.038689;
-            double lon = coords != null ? coords[1] : 121.566210;
+            if (coords == null) return null;
+            double lat = coords[0];
+            double lon = coords[1];
 
             String locKey = (sActiveWatchLocationKey != null && !sActiveWatchLocationKey.isEmpty())
                     ? sActiveWatchLocationKey : "notify";
@@ -2473,7 +2568,7 @@ public class NotifyWeatherHook {
             Class<?> dispatcherClass = resolveTargetClass(cl, sAutoTargets != null ? sAutoTargets.localBroadcastClass : null, "v38", "w38", "e48", "b48");
             if (dispatcherClass == null) return;
 
-            // Convert weatherUpdateFailed into weatherUpdated when our custom sync succeeded
+            // Reset retry throttling when Notify reports a failure
             String autoBm = sAutoTargets != null ? sAutoTargets.localBroadcastMethod : null;
             String strBroadcastMethod = (autoBm != null && hasMethod(dispatcherClass, autoBm, Context.class, String.class)) ? autoBm
                     : (hasMethod(dispatcherClass, "h2", Context.class, String.class) ? "h2"
@@ -2486,12 +2581,9 @@ public class NotifyWeatherHook {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         if (!isWeatherFixEnabled(cl)) return;
                         String action = (String) param.args[1];
-                        if (ACTION_NOTIFY_WEATHER_FAILED_UUID.equals(action)) {
-                            logInfo("[" + dispatcherClass.getSimpleName() + "." + bm + "] Intercepted weatherUpdateFailed UUID -> overriding to weatherUpdated UUID");
-                            param.args[1] = ACTION_NOTIFY_WEATHER_UPDATED_UUID;
-                        } else if ("com.mc.miband.weatherUpdateFailed".equals(action)) {
-                            logInfo("[" + dispatcherClass.getSimpleName() + "." + bm + "] Intercepted weatherUpdateFailed -> overriding to weatherUpdated");
-                            param.args[1] = "com.mc.miband.weatherUpdated";
+                        if (ACTION_NOTIFY_WEATHER_FAILED_UUID.equals(action)
+                                || "com.mc.miband.weatherUpdateFailed".equals(action)) {
+                            sLastSyncTimestamp = 0L; // Allow retry without masking the failure.
                         }
                     }
                 });
@@ -2505,34 +2597,15 @@ public class NotifyWeatherHook {
                         Intent intent = (Intent) param.args[1];
                         if (intent == null) return;
                         String action = intent.getAction();
-                        if (ACTION_NOTIFY_WEATHER_FAILED_UUID.equals(action)) {
-                            logInfo("[" + dispatcherClass.getSimpleName() + ".g2] Intercepted weatherUpdateFailed Intent -> overriding to weatherUpdated UUID");
-                            intent.setAction(ACTION_NOTIFY_WEATHER_UPDATED_UUID);
+                        if (ACTION_NOTIFY_WEATHER_FAILED_UUID.equals(action)
+                                || "com.mc.miband.weatherUpdateFailed".equals(action)) {
+                            sLastSyncTimestamp = 0L;
                         }
                     }
                 });
             }
 
-            // Forward internal Notify logs for legacy builds (Le48.h)
-            if (hasMethod(dispatcherClass, "h", Context.class, String.class, String.class, Exception.class)) {
-                HookBridge.findAndHookMethod(dispatcherClass, "h",
-                        Context.class, String.class, String.class, Exception.class, new HookBridge.MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                String tag = (String) param.args[1];
-                                String msg = (String) param.args[2];
-                                if ((tag != null && (tag.equals("nf8") || tag.equals("kf8")
-                                        || tag.equals("ev5") || tag.equals("cv5") || tag.equals("zu5")
-                                        || tag.equals("lf8") || tag.equals("if8")
-                                        || tag.equals("ey") || tag.equals("uv") || tag.equals("sv") || tag.equals("l8") || tag.equals("as")))
-                                        || (msg != null && (msg.contains("Weather HTTP") || msg.contains("weather HTTP")))) {
-                                    logInfo("[NotifyInternal:" + tag + "] " + msg);
-                                }
-                            }
-                        });
-            }
-
-            logInfo("Hooked internal broadcast dispatcher & logger: " + dispatcherClass.getName() + " (strBroadcast=" + strBroadcastMethod + ")");
+            logInfo("Hooked internal broadcast dispatcher: " + dispatcherClass.getName() + " (strBroadcast=" + strBroadcastMethod + ")");
         } catch (Throwable t) {
             logError("hookBroadcastFailureOverride failed", t);
         }
@@ -2556,7 +2629,10 @@ public class NotifyWeatherHook {
                 // Wait 20s so weather HTTP proxy sync AND the 15s WeatherGnssSettingsRefresh readback finish before starting AGPS file transfer
                 Thread.sleep(20000L);
                 waitHttpProxyIdle(cl, 10000L);
-                runOneClickAgpsUpdateInService(context.getApplicationContext(), cl, sAgpsFormatMode);
+                if (!isAgpsFixEnabled(cl)) return;
+                Intent work = new Intent(BridgeIpc.INTERNAL_AGPS).setPackage(TARGET_PACKAGE);
+                work.putExtra(MainActivity.KEY_AGPS_FORMAT, sAgpsFormatMode);
+                BridgeIpc.sendInternal(context, work);
             } catch (Throwable t) {
                 logError("[AGPS] Failed to trigger automatic AGPS update", t);
             }
@@ -2566,118 +2642,102 @@ public class NotifyWeatherHook {
     // =========================================================================
     // Helper Methods: Real City & Coordinates Resolution
     // =========================================================================
+    private static boolean validCoordinates(double lat, double lon) {
+        return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && (lat != 0 || lon != 0);
+    }
+
+    private static void rememberLocation(String city, double lat, double lon) {
+        if (city == null || city.trim().isEmpty()) return;
+        city = city.trim();
+        WeatherLocation current = sLocation;
+        boolean changed = !city.equals(current.city);
+        if (changed) {
+            sHourly = null;
+            sActiveWatchLocationKey = "notify";
+        }
+        if (validCoordinates(lat, lon)) sLocation = new WeatherLocation(city, lat, lon);
+        else if (changed) sLocation = new WeatherLocation(city, null, null);
+    }
+
+    private static void captureWeatherLocation(JSONObject obj) {
+        if (obj.isNull("location")) return;
+        sWeatherWriteUntil = android.os.SystemClock.elapsedRealtime() + 30_000L;
+        rememberLocation(obj.optString("location", ""), obj.optDouble("latitude", Double.NaN),
+                obj.optDouble("longitude", Double.NaN));
+    }
+
+    private static void applyWeatherLocation(Object data, ClassLoader cl, boolean writing) {
+        String lonField = resolveWeatherLonField(data.getClass());
+        String city = (String) HookBridge.getObjectField(data, "i");
+        double lat = HookBridge.getDoubleField(data, "q");
+        double lon = HookBridge.getDoubleField(data, lonField);
+        WeatherLocation cached = sLocation;
+        if (city != null && !city.trim().isEmpty()) {
+            // A read during an external weather update can still return the previous snapshot.
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (writing || cached.city == null || (cached.lat == null && city.trim().equals(cached.city))
+                    || now >= sWeatherWriteUntil) {
+                if (writing) sWeatherWriteUntil = now + 30_000L;
+                rememberLocation(city, lat, lon);
+                if (writing) saveRealLocationToPrefs(sAppContext, cl, sLocation);
+            }
+        } else if (cached.city != null && !validCoordinates(lat, lon)) {
+            HookBridge.setObjectField(data, "i", cached.city);
+            if (cached.lat != null) {
+                HookBridge.setDoubleField(data, "q", cached.lat);
+                HookBridge.setDoubleField(data, lonField, cached.lon);
+            }
+        }
+    }
+
     private static String getRealCityName(ClassLoader cl) {
         loadRealLocationFromPrefs(cl);
-        if (sRealCityName != null && !sRealCityName.trim().isEmpty()) {
-            return sRealCityName.trim();
-        }
-        return null;
+        return sLocation.city;
     }
 
     private static double[] getRealCoordinates(ClassLoader cl, Object userPrefs) {
-        loadRealLocationFromPrefs(cl);
-        if (userPrefs != null) {
-            try {
-                Object w7 = callUserPrefsWeatherData(userPrefs, cl);
-                if (w7 != null) {
-                    double wLat = HookBridge.getDoubleField(w7, "q");
-                    double wLon = HookBridge.getDoubleField(w7, resolveWeatherLonField(w7.getClass()));
-                    if (Math.abs(wLat) > 0.001 || Math.abs(wLon) > 0.001) {
-                        sRealLatitude = wLat;
-                        sRealLongitude = wLon;
-                        return new double[]{wLat, wLon};
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            double[] latLon = callUserPrefsLatLon(userPrefs);
-            if (latLon != null) {
-                sRealLatitude = latLon[0];
-                sRealLongitude = latLon[1];
-                return latLon;
-            }
-        }
-        if (sRealLatitude != null && sRealLongitude != null
-                && (Math.abs(sRealLatitude) > 0.001 || Math.abs(sRealLongitude) > 0.001)) {
-            return new double[]{sRealLatitude, sRealLongitude};
-        }
-        return new double[]{25.038689, 121.566210};
+        WeatherLocation location = sLocation;
+        if (location.lat != null) return new double[]{location.lat, location.lon};
+        if (location.city != null && android.os.SystemClock.elapsedRealtime() < sWeatherWriteUntil) return null;
+        return callUserPrefsLatLon(userPrefs);
     }
+
+    private static final ThreadLocal<Boolean> sLoadingLocation = new ThreadLocal<>();
 
     private static void loadRealLocationFromPrefs(ClassLoader cl) {
+        if (sAppContext == null || Boolean.TRUE.equals(sLoadingLocation.get())) return;
+        sLoadingLocation.set(true);
         try {
             Class<?> userPrefsClass = findClassSafe(cl, "com.mc.miband1.model.UserPreferences");
-            if (userPrefsClass == null) return;
-            String freshW7City = null;
-            if (sAppContext != null) {
-                Object prefs = HookBridge.callStaticMethod(userPrefsClass, "getInstance", sAppContext);
-                if (prefs != null) {
-                    try {
-                        Object w7 = callUserPrefsWeatherData(prefs, cl);
-                        if (w7 != null) {
-                            String wCity = (String) HookBridge.getObjectField(w7, "i");
-                            double wLat = HookBridge.getDoubleField(w7, "q");
-                            double wLon = HookBridge.getDoubleField(w7, resolveWeatherLonField(w7.getClass()));
-                            if (wCity != null && !wCity.trim().isEmpty()
-                                    && !"Hengke Village".equalsIgnoreCase(wCity.trim())
-                                    && !"興隆里".equals(wCity.trim())) {
-                                freshW7City = wCity.trim();
-                                sRealCityName = freshW7City;
-                            }
-                            if (Math.abs(wLat) > 0.001 || Math.abs(wLon) > 0.001) {
-                                sRealLatitude = wLat;
-                                sRealLongitude = wLon;
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                    double[] latLon = callUserPrefsLatLon(prefs);
-                    if (latLon != null) {
-                        sRealLatitude = latLon[0];
-                        sRealLongitude = latLon[1];
-                    }
-                }
+            Object prefs = userPrefsClass == null ? null
+                    : HookBridge.callStaticMethod(userPrefsClass, "getInstance", sAppContext);
+            if (prefs != null) {
+                try {
+                    Object weather = callUserPrefsWeatherData(prefs, cl);
+                    if (weather != null) applyWeatherLocation(weather, cl, false);
+                } catch (Throwable ignored) {}
             }
             SharedPreferences sp = getNotifySharedPrefs(cl);
-            if (sp != null) {
-                if (freshW7City == null) {
-                    String savedCustomCity = sp.getString("balance2_real_city", null);
-                    if (savedCustomCity != null && !savedCustomCity.trim().isEmpty()) {
-                        sRealCityName = savedCustomCity.trim();
-                    } else if (sRealCityName == null || sRealCityName.isEmpty()) {
-                        String v7City = sp.getString("weather_city", null);
-                        if (v7City != null && !v7City.trim().isEmpty()
-                                && !"Hengke Village".equalsIgnoreCase(v7City.trim())
-                                && !"興隆里".equals(v7City.trim())) {
-                            sRealCityName = v7City.trim();
-                        }
-                    }
+            if (sp != null && sLocation.lat == null) {
+                String city = sp.getString("balance2_real_city", null);
+                if (city != null && (sLocation.city == null || sLocation.city.equals(city))) {
+                    rememberLocation(city,
+                            Double.longBitsToDouble(sp.getLong("balance2_real_lat", 0L)),
+                            Double.longBitsToDouble(sp.getLong("balance2_real_lon", 0L)));
                 }
-                if (sp.contains("balance2_real_lat") && sRealLatitude == null) {
-                    double lat = Double.longBitsToDouble(sp.getLong("balance2_real_lat", 0L));
-                    if (Math.abs(lat) > 0.001) sRealLatitude = lat;
-                }
-                if (sp.contains("balance2_real_lon") && sRealLongitude == null) {
-                    double lon = Double.longBitsToDouble(sp.getLong("balance2_real_lon", 0L));
-                    if (Math.abs(lon) > 0.001) sRealLongitude = lon;
-                }
+                if (sLocation.city == null) rememberLocation(sp.getString("weather_city", null), 0, 0);
             }
-            if ((sRealCityName == null || sRealCityName.isEmpty()) && sAppContext != null) {
-                Object prefs = HookBridge.callStaticMethod(userPrefsClass, "getInstance", sAppContext);
-                if (prefs != null) {
-                    String a7 = callUserPrefsCity(prefs);
-                    if (a7 != null && !a7.trim().isEmpty()
-                            && !"Hengke Village".equalsIgnoreCase(a7.trim())
-                            && !"興隆里".equals(a7.trim())) {
-                        sRealCityName = a7.trim();
-                    }
-                }
-            }
+            if (sLocation.city == null && prefs != null) rememberLocation(callUserPrefsCity(prefs), 0, 0);
         } catch (Throwable ignored) {
+        } finally {
+            sLoadingLocation.remove();
         }
     }
 
-    private static void saveRealLocationToPrefs(Context ctx, ClassLoader cl, String city, Double lat, Double lon) {
+    private static void saveRealLocationToPrefs(Context ctx, ClassLoader cl, WeatherLocation location) {
+        String city = location.city;
+        if (city == null) return;
+        Double lat = location.lat, lon = location.lon;
         try {
             if (ctx != null && sAppContext == null) {
                 sAppContext = ctx.getApplicationContext();
@@ -2693,6 +2753,8 @@ public class NotifyWeatherHook {
                 if (lat != null && lon != null) {
                     ed.putLong("balance2_real_lat", Double.doubleToRawLongBits(lat));
                     ed.putLong("balance2_real_lon", Double.doubleToRawLongBits(lon));
+                } else {
+                    ed.remove("balance2_real_lat").remove("balance2_real_lon");
                 }
                 ed.apply();
             }
@@ -2822,18 +2884,36 @@ public class NotifyWeatherHook {
                         if (!isAgpsFixEnabled(cl)) return;
                         Context ctx = (Context) param.args[0];
                         if (ctx == null) ctx = sAppContext;
+                        // The one-click path has already prepared the file for this dispatch.
+                        java.io.File prepared = TRANSFERS.preparedFile();
+                        if (prepared != null) {
+                            param.setResult(prepared);
+                            return;
+                        }
+                        long id = TRANSFERS.beginAgps();
+                        if (id == 0) {
+                            param.setResult(null);
+                            return;
+                        }
                         try {
                             java.io.File uihFile = prepareZeppOs6AgpsUihFile(ctx, cl);
                             if (uihFile != null && uihFile.exists() && uihFile.length() > 32) {
                                 logInfo("[" + uvClass.getSimpleName() + "." + pm + "] Prepared valid Zepp OS 6 UIHH AGPS file: "
                                         + uihFile.getAbsolutePath() + " (" + uihFile.length() + " bytes)");
+                                if (!TRANSFERS.ready(id, uihFile)) {
+                                    param.setResult(null);
+                                    return;
+                                }
+                                scheduleTransferTimeout(id, cl);
                                 param.setResult(uihFile);
                             } else {
+                                TRANSFERS.finishAgps(id);
                                 logError("[" + uvClass.getSimpleName() + "." + pm + "] prepareZeppOs6AgpsUihFile returned null/empty -> broadcasting firmwareKO to prevent UI hang", null);
                                 broadcastFirmwareKo(ctx, cl);
                                 param.setResult(null);
                             }
                         } catch (Throwable t) {
+                            TRANSFERS.finishAgps(id);
                             logError("[" + uvClass.getSimpleName() + "." + pm + "] Exception in Zepp OS 6 AGPS packer", t);
                             broadcastFirmwareKo(ctx, cl);
                             param.setResult(null);
@@ -2863,7 +2943,8 @@ public class NotifyWeatherHook {
                                     && data[0] == 'U' && data[1] == 'I' && data[2] == 'H' && data[3] == 'H'
                                     && data[32] == 1) {
                                 int firstTag = data[33] & 0xFF;
-                                if (firstTag >= 0x95 && firstTag <= 0x98) {
+                                if (firstTag >= 0x95 && firstTag <= 0x98
+                                        && validatedAgpsMode(data, false) == AGPS_MODE_ELPO) {
                                     java.lang.reflect.Constructor<?> ctor = finalParserClass.getDeclaredConstructor();
                                     ctor.setAccessible(true);
                                     Object accepted = ctor.newInstance();
@@ -2897,8 +2978,15 @@ public class NotifyWeatherHook {
                         Object bleMgr = param.args[0];
                         java.io.File f = (java.io.File) param.args[1];
                         if (f != null && f.exists()) {
+                            // Notify can also initiate an update from its own firmware UI.
+                            long id = TRANSFERS.beginSend();
+                            if (id == 0) {
+                                Class<?> ret = ((Method) param.method).getReturnType();
+                                param.setResult(ret == boolean.class ? Boolean.FALSE : null);
+                                return;
+                            }
+                            scheduleTransferTimeout(id, cl);
                             sCurrentAgpsTotalBytes = (int) f.length();
-                            sAgpsTransferActive = true;
                             sAgpsTransferStartMs = System.currentTimeMillis();
                             sLoggedAgpsBleParams = false;
                             sLastAgpsInstallStatus = -1;
@@ -3118,7 +3206,7 @@ public class NotifyWeatherHook {
                             if (!isAgpsFixEnabled(cl)) return;
                             try {
                                 int mode = HookBridge.getIntField(param.thisObject, "f");
-                                if (mode != 3 && !sAgpsTransferActive) return;
+                                if (mode != 3 || TRANSFERS.dispatched() == 0) return;
                                 int bytesSent = (Integer) param.args[0];
                                 int total = sCurrentAgpsTotalBytes > 0 ? sCurrentAgpsTotalBytes : 318066;
                                 int pct = Math.max(1, Math.min(98, (int) ((bytesSent * 100L) / total)));
@@ -3144,12 +3232,19 @@ public class NotifyWeatherHook {
                     HookBridge.findAndHookMethod(ku8Class, ku8DoneM, boolean.class, new HookBridge.MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
-                            if (!isAgpsFixEnabled(cl)) return;
                             try {
                                 int mode = HookBridge.getIntField(param.thisObject, "f");
                                 if (mode != 3) return;
+                                // Some Notify builds expose the progress callback without a resolvable send method.
+                                long observed = TRANSFERS.dispatched();
+                                if (observed == 0 && TRANSFERS.current() == 0 && isAgpsFixEnabled(cl)
+                                        && sLastAgpsInstallStatus == -1) {
+                                    observed = TRANSFERS.beginSend();
+                                    if (observed != 0) scheduleTransferTimeout(observed, cl);
+                                }
+                                final long session = observed;
+                                if (session == 0) return;
                                 boolean success = (Boolean) param.args[0];
-                                sAgpsTransferActive = false;
                                 Object s6Candidate = null;
                                 for (String fn : new String[]{"i", "g", "q", "w"}) {
                                     try {
@@ -3172,6 +3267,7 @@ public class NotifyWeatherHook {
                                 if (!success) {
                                     // Prevent sending [0x05] on failure and immediately notify failure so UI doesn't hang!
                                     sLastAgpsInstallStatus = 0xFE;
+                                    TRANSFERS.finishAgps(session);
                                     notifyAgpsProgress(sAppContext, cl, 0, "❌ AGPS 藍牙傳輸失敗，請確認手錶連線穩定後重試", true, false);
                                     broadcastFirmwareKo(sAppContext, cl);
                                     if (s6Obj != null) {
@@ -3183,33 +3279,38 @@ public class NotifyWeatherHook {
                                 }
 
                                 // Transfer succeeded! Notify 99% while watch installs uih.bin on Endpoint 0x42 (UART flash can take ~35-50s for EPO)
-                                notifyAgpsProgress(sAppContext, cl, 1, "⏳ 藍牙傳輸 100% 完成 (" + String.format(Locale.US, "%.1fs", transferElapsedMs / 1000.0) + ")，手錶正在寫入星曆...", false, true);
+                                notifyAgpsProgress(sAppContext, cl, 99, "⏳ 藍牙傳輸 100% 完成 (" + String.format(Locale.US, "%.1fs", transferElapsedMs / 1000.0) + ")，手錶正在寫入星曆...", false, true);
 
                                 // Schedule adaptive completion watchdog: wait while cmd=0x06 flash progress keeps arriving (up to 90s max)
                                 final long transferFinishMark = System.currentTimeMillis();
                                 sLastAgpsFlashProgressMs = transferFinishMark;
                                 final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+                                final java.util.concurrent.atomic.AtomicBoolean queried = new java.util.concurrent.atomic.AtomicBoolean();
                                 final Runnable[] watchdogHolder = new Runnable[1];
                                 watchdogHolder[0] = () -> {
                                     try {
-                                        if (sLastAgpsInstallStatus != -1 || sLastCompletedAgpsTransferMs >= transferFinishMark) {
+                                        if (TRANSFERS.current() != session || sLastAgpsInstallStatus != -1 || sLastCompletedAgpsTransferMs >= transferFinishMark) {
                                             return;
                                         }
                                         long now = System.currentTimeMillis();
                                         long sinceBle = now - transferFinishMark;
                                         long sinceProgress = now - sLastAgpsFlashProgressMs;
-                                        if (sinceProgress < 20000L && sinceBle < 90000L) {
+                                        if (sinceBle < 90000L) {
+                                            if (sinceProgress >= 20000L && queried.compareAndSet(false, true)) {
+                                                queryWatchAgpsConfigOnEndpoint0A(cl);
+                                            }
                                             mainHandler.postDelayed(watchdogHolder[0], 10000L);
                                             return;
                                         }
-                                        logInfo("[Lku8.l] Watch Endpoint 0x42 did not send 0x07 (sinceBle=" + sinceBle
-                                                + "ms, sinceProgress=" + sinceProgress + "ms) -> querying 0x0A and triggering fallback completion");
-                                        recordAgpsUpdateSuccess(sAppContext, cl);
-                                        if (s6Obj != null) {
-                                            Object bm7 = HookBridge.getObjectField(s6Obj, "d");
-                                            callAgpsCompletionCallback(bm7, true);
-                                        }
+                                        if (!TRANSFERS.finishAgps(session)) return;
+                                        sLastAgpsInstallStatus = 0xFB;
+                                        notifyAgpsProgress(sAppContext, cl, -1,
+                                                "手錶尚未確認寫入，保留上次成功時間，正在查詢手錶", true, false);
                                         queryWatchAgpsConfigOnEndpoint0A(cl);
+                                        broadcastFirmwareKo(sAppContext, cl);
+                                        if (s6Obj != null) {
+                                            callAgpsCompletionCallback(HookBridge.getObjectField(s6Obj, "d"), false);
+                                        }
                                     } catch (Throwable t) {
                                         logError("[Lku8.l] Fallback completion error", t);
                                     }
@@ -3230,7 +3331,8 @@ public class NotifyWeatherHook {
                 HookBridge.findAndHookMethod(s6Class, "f", xpClass, int.class, byte[].class, new HookBridge.MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!isAgpsFixEnabled(cl)) return;
+                        final long session = TRANSFERS.dispatched();
+                        if (session == 0) return; // Delayed or duplicate status, or still downloading.
                         try {
                             byte[] data = (byte[]) param.args[2];
                             if (data == null || data.length == 0) return;
@@ -3241,6 +3343,7 @@ public class NotifyWeatherHook {
                                 int status = data.length > 1 ? (data[1] & 0xFF) : 0;
                                 if (status != 1) {
                                     sLastAgpsInstallStatus = status == 0 ? 0xFD : status;
+                                    TRANSFERS.finishAgps(session);
                                     notifyAgpsProgress(sAppContext, cl, 0,
                                             "❌ 手錶拒絕開始 AGPS 傳輸 (0x04 status=0x" + Integer.toHexString(status) + ")，請稍後重試",
                                             true, false);
@@ -3258,17 +3361,22 @@ public class NotifyWeatherHook {
                                         | ((data[8] & 0xFF) << 24);
                                 int pct = totalBytes > 0 ? Math.max(1, Math.min(99, (int) ((installedBytes * 100L) / totalBytes))) : 99;
                                 notifyAgpsProgress(sAppContext, cl, pct, "⏳ 手錶正在驗證並寫入 AGPS 星曆 (" + pct + "%)...", false, true);
-                            } else if (cmd == 0x07) {
-                                int status = data.length > 1 ? (data[1] & 0xFF) : 1;
+                            } else if (cmd == 0x07 && data.length >= 2) {
+                                if (TRANSFERS.dispatched() != session) return;
+                                int status = data[1] & 0xFF;
                                 sLastAgpsInstallStatus = status;
                                 logInfo("[Ls6.f] Watch Endpoint 0x42 reported AGPS install finished! status=0x" + Integer.toHexString(status));
                                 if (status == 1) {
-                                    recordAgpsUpdateSuccess(sAppContext, cl);
+                                    try {
+                                        recordAgpsUpdateSuccess(sAppContext, cl);
+                                    } finally {
+                                        TRANSFERS.finishAgps(session);
+                                    }
                                     new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
                                         queryWatchAgpsConfigOnEndpoint0A(cl);
                                     }, 1000L);
                                 } else {
-                                    sLastCompletedAgpsTransferMs = System.currentTimeMillis();
+                                    TRANSFERS.finishAgps(session);
                                     notifyAgpsProgress(sAppContext, cl, 0,
                                             "❌ 手錶拒絕 AGPS 檔案 (status=0x" + Integer.toHexString(status) + ")，請確認封裝格式與手錶相容",
                                             true, false);
@@ -3348,14 +3456,18 @@ public class NotifyWeatherHook {
                 logInfo("[AGPS-0x0A] Watch hardware reported AGPS timestamps: updateMs=" + watchUpdMs
                         + " (" + formatTimestampDisplay(watchUpdMs) + "), expireMs=" + watchExpMs
                         + " (" + formatTimestampDisplay(watchExpMs) + ")");
+                // Compare update epochs, not expiry maxima. A newer EPO can expire before an ELPO.
                 boolean changed = false;
-                if (watchUpdMs > 0L && (sAgpsLastUpdateMs <= 0L || watchUpdMs >= sAgpsLastUpdateMs
-                        || (System.currentTimeMillis() - sLastCompletedAgpsTransferMs > 180_000L))) {
+                boolean current = watchUpdMs > 0 && (watchUpdMs >= sAgpsLastUpdateMs
+                        || (sLastCompletedAgpsTransferMs > 0L
+                            && sAgpsLastUpdateMs == sLastCompletedAgpsTransferMs
+                            && watchUpdMs >= sLastCompletedAgpsTransferMs - 120_000L));
+                if (current) {
+                    if (watchUpdMs > sAgpsLastUpdateMs) sAgpsExpireMs = 0L;
                     sAgpsLastUpdateMs = watchUpdMs;
                     changed = true;
                 }
-                if (watchExpMs > 0L && watchExpMs > watchUpdMs + (12L * 3600L * 1000L)
-                        && (sAgpsExpireMs <= 0L || watchExpMs > sAgpsExpireMs)) {
+                if ((current || (watchUpdMs == 0L && sAgpsExpireMs == 0L)) && watchExpMs > sAgpsLastUpdateMs) {
                     sAgpsExpireMs = watchExpMs;
                     changed = true;
                 }
@@ -3493,7 +3605,7 @@ public class NotifyWeatherHook {
             internal.putExtra("success", success);
             internal.putExtra(PREF_AGPS_LAST_UPDATE_MS, sAgpsLastUpdateMs);
             internal.putExtra(PREF_AGPS_EXPIRE_MS, sAgpsExpireMs);
-            ctx.sendBroadcast(internal);
+            BridgeIpc.sendInternal(ctx, internal);
 
             // 3. Broadcast to MainActivity (com.amazfit.balance2fix)
             broadcastStatusToModuleApp(ctx, msg);
@@ -3506,12 +3618,7 @@ public class NotifyWeatherHook {
         long now = System.currentTimeMillis();
         sLastCompletedAgpsTransferMs = now;
         sAgpsLastUpdateMs = now;
-        if (sLastPackedAgpsExpireMs > now + (12L * 3600L * 1000L)) {
-            sAgpsExpireMs = sLastPackedAgpsExpireMs;
-        } else {
-            long validDays = (sLastPackedAgpsLabel != null && sLastPackedAgpsLabel.contains("ELPO")) ? 7L : 3L;
-            sAgpsExpireMs = now + validDays * 24L * 3600L * 1000L;
-        }
+        sAgpsExpireMs = sLastPackedAgpsExpireMs; // Unknown until DAT or watch supplies an expiry.
 
         saveModuleConfigToNotifyPrefs(cl);
 
@@ -3528,7 +3635,8 @@ public class NotifyWeatherHook {
 
         java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
         String doneMsg = "✅ AGPS 星曆更新成功！(" + sdf.format(new java.util.Date(now))
-                + "，有效期至 " + sdf.format(new java.util.Date(sAgpsExpireMs)) + ")";
+                + (sAgpsExpireMs > 0L ? "，有效期至 " + sdf.format(new java.util.Date(sAgpsExpireMs))
+                                     : "，有效期待手錶確認") + ")";
         logInfo("[AGPS] " + doneMsg);
         notifyAgpsProgress(ctx, cl, 100, doneMsg, true, true);
     }
@@ -3723,36 +3831,44 @@ public class NotifyWeatherHook {
         return sWatchAgpsCapMask == 0L || (sWatchAgpsCapMask & (0xFL << 16)) != 0L;
     }
 
-    private static boolean uihhMatchesDesiredMode(byte[] uihBytes, int desiredMode) {
-        if (uihBytes == null || uihBytes.length < 42) return false;
-        if (uihBytes[0] != 0x55 || uihBytes[1] != 0x49 || uihBytes[2] != 0x48 || uihBytes[3] != 0x48) {
-            return false;
+    // Inspect the entire container before trusting cached data or accepting unknown ELPO tags.
+    private static int validatedAgpsMode(byte[] data, boolean restoreMetadata) {
+        if (data == null || data.length < 43 || data[0] != 'U' || data[1] != 'I'
+                || data[2] != 'H' || data[3] != 'H' || readUint32LE(data, 22) != data.length - 32) return 0;
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(data, 32, data.length - 32);
+        if (crc.getValue() != readUint32LE(data, 12)) return 0;
+        int mode = 0;
+        Set<Integer> seen = new HashSet<>();
+        List<byte[]> records = new ArrayList<>();
+        for (int pos = 32; pos < data.length;) {
+            if (data.length - pos < 10 || data[pos] != 1) return 0;
+            int tag = data[pos + 1] & 255;
+            if (!isTagAllowedByWatchMask(tag) || !seen.add(tag)) return 0;
+            int type = tag >= 0x95 ? AGPS_MODE_ELPO : AGPS_MODE_EPO;
+            if (mode != 0 && mode != type) return 0;
+            mode = type;
+            int size = (int) readUint32LE(data, pos + 2);
+            if (size <= 0 || size > data.length - pos - 10) return 0;
+            crc.reset();
+            crc.update(data, pos + 10, size);
+            if (crc.getValue() != readUint32LE(data, pos + 6)) return 0;
+            pos += 10 + size;
+            if (size >= 72) records.add(Arrays.copyOfRange(data, pos - 72, pos));
         }
-        boolean hasLto = false;
-        boolean hasEpo = false;
-        boolean hasElpo = false;
-        int pos = 32;
-        while (pos + 10 <= uihBytes.length) {
-            if (uihBytes[pos] != 0x01) break;
-            int tag = uihBytes[pos + 1] & 0xFF;
-            int itemLen = (uihBytes[pos + 2] & 0xFF)
-                    | ((uihBytes[pos + 3] & 0xFF) << 8)
-                    | ((uihBytes[pos + 4] & 0xFF) << 16)
-                    | ((uihBytes[pos + 5] & 0xFF) << 24);
-            if (itemLen <= 0 || pos + 10 + itemLen > uihBytes.length) break;
-            if (tag == 0x8B) hasLto = true;
-            if (tag == 0x8C || tag == 0x8D || tag == 0x8E || tag == 0x8F) hasEpo = true;
-            if (tag == 0x95 || tag == 0x96 || tag == 0x97 || tag == 0x98 || tag == 0x99) hasElpo = true;
-            pos += 10 + itemLen;
+        long expiry = computeAgpsDatExpireMs(records);
+        if (expiry > 0L && expiry <= System.currentTimeMillis()) return 0;
+        if (restoreMetadata) {
+            sLastPackedAgpsLabel = mode == AGPS_MODE_ELPO ? "Zepp 官方 ELPO" : "Zepp OS 6 EPO";
+            sLastPackedAgpsExpireMs = expiry;
         }
-        if (hasLto) return false; // Balance 2 does not support LTO (0x8B)
-        if (desiredMode == AGPS_MODE_ELPO) {
-            if (watchSupportsElpo() && hasZeppAppToken()) {
-                return hasElpo;
-            }
-            return hasElpo || hasEpo;
-        }
-        return hasEpo && !hasElpo;
+        return mode;
+    }
+
+    private static boolean uihhMatchesDesiredMode(byte[] data, int desiredMode) {
+        int mode = validatedAgpsMode(data, false);
+        return mode != 0 && (mode == desiredMode || (desiredMode == AGPS_MODE_ELPO
+                && mode == AGPS_MODE_EPO && (!hasZeppAppToken() || !watchSupportsElpo())));
     }
 
     /**
@@ -3781,6 +3897,7 @@ public class NotifyWeatherHook {
                 // Case 1: Already a UIHH container ("UIHH" = 0x55, 0x49, 0x48, 0x48)
                 if (rawBytes[0] == 0x55 && rawBytes[1] == 0x49 && rawBytes[2] == 0x48 && rawBytes[3] == 0x48) {
                     if (uihhMatchesDesiredMode(rawBytes, sAgpsFormatMode)) {
+                        validatedAgpsMode(rawBytes, true);
                         logInfo("[AGPS] Reusing valid UIHH cache (" + rawBytes.length + " bytes, mode=" + sAgpsFormatMode + ")");
                         writeAllBytes(uihBin, rawBytes);
                         java.io.File agpsZip = new java.io.File(ctx.getCacheDir(), "agps.zip");
@@ -3794,7 +3911,7 @@ public class NotifyWeatherHook {
                 } else if (rawBytes[0] == 0x50 && rawBytes[1] == 0x4B && rawBytes[2] == 0x03 && rawBytes[3] == 0x04) {
                     // Case 2: ZIP archive ("PK\x03\x04")
                     byte[] packed = packAgpsZipBytesToUihh(cl, rawBytes, sAgpsFormatMode);
-                    if (packed != null && packed.length > 32) {
+                    if (validatedAgpsMode(packed, true) != 0 && uihhMatchesDesiredMode(packed, sAgpsFormatMode)) {
                         writeAllBytes(uihBin, packed);
                         return uihBin;
                     }
@@ -3913,7 +4030,7 @@ public class NotifyWeatherHook {
         logInfo("[AGPS-ELPO] Downloaded ELPO ZIP: " + zipBytes.length + " bytes");
 
         byte[] uihBytes = packAgpsZipBytesToUihh(cl, zipBytes, AGPS_MODE_ELPO);
-        if (uihBytes == null || uihBytes.length <= 32) {
+        if (validatedAgpsMode(uihBytes, true) != AGPS_MODE_ELPO) {
             throw new java.io.IOException("Failed to pack ELPO UIHH container from ZIP (" + elpoFileUrl + ")");
         }
 
@@ -3944,7 +4061,7 @@ public class NotifyWeatherHook {
         logInfo("[AGPS-EPO] Downloaded EPO ZIP: " + zipBytes.length + " bytes");
 
         byte[] uihBytes = packAgpsZipBytesToUihh(cl, zipBytes, AGPS_MODE_EPO);
-        if (uihBytes == null || uihBytes.length <= 32) {
+        if (validatedAgpsMode(uihBytes, true) != AGPS_MODE_EPO) {
             throw new java.io.IOException("Failed to pack EPO UIHH container from downloaded ZIP (" + fullZipUrl + ")");
         }
 
@@ -4058,8 +4175,8 @@ public class NotifyWeatherHook {
             }
         }
 
-        // 2. Filename fallback for ELPO if MANIFEST.MF was missing or non-JSON
-        if (elpoItems.isEmpty()) {
+        // 2. Fill missing ELPO entries without replacing manifest assignments.
+        if (elpoItems.size() < 5) {
             for (java.util.Map.Entry<String, byte[]> e : entries.entrySet()) {
                 String up = e.getKey().toUpperCase(Locale.US);
                 if (!up.contains("ELPO")) continue;
@@ -4067,9 +4184,9 @@ public class NotifyWeatherHook {
                 if (up.contains("GPS") || up.contains("_G_") || up.contains("_G.")) tagVal = 0x95;
                 else if (up.contains("GLO") || up.contains("_R_")) tagVal = 0x96;
                 else if (up.contains("GAL")) tagVal = 0x97;
-                else if (up.contains("BDS") || up.contains("BEIDOU")) tagVal = 0x98;
+                else if (up.contains("BDS") || up.contains("_BD_") || up.contains("BEIDOU")) tagVal = 0x98;
                 else if (up.contains("QZS")) tagVal = 0x99;
-                if (tagVal > 0 && isTagAllowedByWatchMask(tagVal) && e.getValue() != null && e.getValue().length > 0) {
+                if (tagVal > 0 && !elpoItems.containsKey((byte) tagVal) && isTagAllowedByWatchMask(tagVal) && e.getValue() != null && e.getValue().length > 0) {
                     elpoItems.put((byte) tagVal, e.getValue());
                     logInfo("[AGPS-ELPO] Filename matched tag=0x" + Integer.toHexString(tagVal)
                             + ", file=" + e.getKey() + " (" + e.getValue().length + " bytes)");
@@ -4115,7 +4232,6 @@ public class NotifyWeatherHook {
     private static long computeAgpsDatExpireMs(java.util.Collection<byte[]> datFiles) {
         if (datFiles == null || datFiles.isEmpty()) return 0L;
         final long GPS_EPOCH_MS = 315964800000L; // 1980-01-06T00:00:00Z
-        long now = System.currentTimeMillis();
         long minValidEndMs = Long.MAX_VALUE;
         for (byte[] data : datFiles) {
             if (data == null || data.length < 72) continue;
@@ -4125,7 +4241,7 @@ public class NotifyWeatherHook {
                     | ((data[off + 2] & 0xFF) << 16);
             if (gpsHours > 350000 && gpsHours < 700000) { // ~2020..2059 sanity range
                 long endMs = GPS_EPOCH_MS + (gpsHours + 6L) * 3600L * 1000L;
-                if (endMs > now && endMs < minValidEndMs) {
+                if (endMs < minValidEndMs) {
                     minValidEndMs = endMs;
                 }
             }
@@ -4244,11 +4360,32 @@ public class NotifyWeatherHook {
         }
     }
 
+    private static void scheduleTransferTimeout(long id, ClassLoader cl) {
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+            if (TRANSFERS.finishAgps(id)) {
+                sLastAgpsInstallStatus = 0xFB;
+                notifyAgpsProgress(sAppContext, cl, 0, "AGPS 傳輸逾時，尚未確認更新", true, false);
+                broadcastFirmwareKo(sAppContext, cl);
+            }
+        }, 300000L);
+    }
+
     private static void runOneClickAgpsUpdateInService(Context ctx, ClassLoader cl, int mode) {
         if (ctx == null) ctx = sAppContext;
         if (ctx == null) return;
+        if (!isAgpsFixEnabled(cl)) {
+            notifyAgpsProgress(ctx, cl, 0, "AGPS 修正已關閉", true, false);
+            return;
+        }
+        final long handshakeSeq = TRANSFERS.beginAgps();
+        if (handshakeSeq == 0) {
+            notifyAgpsProgress(ctx, cl, -1, "已有藍牙傳輸進行中，請稍後再試", true, false);
+            return;
+        }
         try {
             int normalized = normalizeAgpsMode(mode);
+            sAgpsFormatMode = normalized;
+            saveModuleConfigToNotifyPrefs(cl);
             String modeLabel = (normalized == AGPS_MODE_ELPO)
                     ? "Zepp 官方 ELPO (0x95~0x98)"
                     : "Zepp OS 6 EPO (0x8C~0x8E)";
@@ -4272,7 +4409,13 @@ public class NotifyWeatherHook {
                     }
                 }
             }
+            if (!isAgpsFixEnabled(cl)) {
+                TRANSFERS.finishAgps(handshakeSeq);
+                notifyAgpsProgress(ctx, cl, 0, "AGPS 修正已關閉", true, false);
+                return;
+            }
             if (!bleReady) {
+                TRANSFERS.finishAgps(handshakeSeq);
                 logInfo("[OneClickAGPS] Aborting before Endpoint 0x42 handshake: watch BLE not connected (bleMgr=" + (bleMgr != null) + ")");
                 notifyAgpsProgress(ctx, cl, 0, "❌ 手錶尚未連線，請確認 Notify 已連上手錶後再試", true, false);
                 return;
@@ -4288,7 +4431,8 @@ public class NotifyWeatherHook {
                     : android.net.Uri.fromFile(uihFile);
 
             final int agpsTypeExtra = AGPS_MODE_EPO; // Notify's Zepp OS 6 UIHH transfer pipeline uses type=2
-            final long handshakeSeq = ++sAgpsHandshakeSeq;
+            if (!TRANSFERS.ready(handshakeSeq, uihFile)) return;
+            scheduleTransferTimeout(handshakeSeq, cl);
             final long dispatchMark = System.currentTimeMillis();
             sLastAgpsInstallStatus = -1;
 
@@ -4301,7 +4445,7 @@ public class NotifyWeatherHook {
             mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    if (sAgpsHandshakeSeq != handshakeSeq) return;
+                    if (TRANSFERS.current() != handshakeSeq) return;
                     if (sAgpsTransferStartMs >= dispatchMark || sLastEndpoint42EventMs >= dispatchMark || sLastAgpsInstallStatus != -1) {
                         return;
                     }
@@ -4313,11 +4457,12 @@ public class NotifyWeatherHook {
                     mainHandler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
-                            if (sAgpsHandshakeSeq != handshakeSeq) return;
+                            if (TRANSFERS.current() != handshakeSeq) return;
                             if (sAgpsTransferStartMs >= dispatchMark || sLastEndpoint42EventMs >= dispatchMark || sLastAgpsInstallStatus != -1) {
                                 return;
                             }
                             logInfo("[OneClickAGPS] Endpoint 0x42 handshake still silent after retry (>16s) -> failing cleanly");
+                            if (!TRANSFERS.finishAgps(handshakeSeq)) return;
                             sLastAgpsInstallStatus = 0xFC;
                             notifyAgpsProgress(finalCtx, cl, 0, "❌ 手錶無回應 AGPS 握手 (Endpoint 0x42 超時)，請喚醒手錶螢幕後重試", true, false);
                             broadcastFirmwareKo(finalCtx, cl);
@@ -4326,6 +4471,7 @@ public class NotifyWeatherHook {
                 }
             }, 6000L);
         } catch (Throwable t) {
+            TRANSFERS.finishAgps(handshakeSeq);
             logError("[OneClickAGPS] Failed to download/start AGPS update", t);
             notifyAgpsProgress(ctx, cl, 0, "❌ 下載或封裝 AGPS 失敗: " + t.getMessage(), true, false);
         }
@@ -4454,7 +4600,7 @@ public class NotifyWeatherHook {
                         // Request live GATT & MiBle dump from :NotifyService in background
                         Intent dumpIntent = new Intent(ACTION_DUMP_GATT);
                         dumpIntent.setPackage(TARGET_PACKAGE);
-                        activity.sendBroadcast(dumpIntent);
+                        BridgeIpc.sendInternal(activity, dumpIntent);
                     } catch (Throwable t) {
                         logError("BandSettingsActivity.onCreate UI injection failed", t);
                     }
@@ -4749,10 +4895,10 @@ public class NotifyWeatherHook {
         } catch (Throwable ignored) {
         }
 
-        Intent intent = new Intent(MainActivity.ACTION_ONE_CLICK_AGPS);
+        Intent intent = new Intent(BridgeIpc.INTERNAL_AGPS);
         intent.setPackage(TARGET_PACKAGE);
         intent.putExtra(MainActivity.KEY_AGPS_FORMAT, normalized);
-        activity.sendBroadcast(intent);
+        BridgeIpc.sendInternal(activity, intent);
     }
 
     private static void showAgpsUpdateDialog(final android.app.Activity activity, final ClassLoader cl) {
@@ -5019,7 +5165,7 @@ public class NotifyWeatherHook {
                 // 1. Launch MiuiSecurityBluetoothSettings with BLE MAC in extra.NAME (opens MiuiSecurityBluetoothMatchDeviceFragment directly)
                 Intent pairIntent = new Intent(ACTION_PAIR_UNLOCK_CHAR);
                 pairIntent.setPackage(TARGET_PACKAGE);
-                activity.sendBroadcast(pairIntent);
+                BridgeIpc.sendInternal(activity, pairIntent);
                 launchMiuiSecurityBluetoothSettings(activity, watchMac);
             } else if (which == 1) {
                 // 2. Open MiuiSecurityBluetoothSettingsFragment management screen
@@ -5099,7 +5245,7 @@ public class NotifyWeatherHook {
         // Trigger fresh GATT dump in :NotifyService
         Intent dumpIntent = new Intent(ACTION_DUMP_GATT);
         dumpIntent.setPackage(TARGET_PACKAGE);
-        activity.sendBroadcast(dumpIntent);
+        BridgeIpc.sendInternal(activity, dumpIntent);
 
         android.widget.Toast.makeText(activity, "正在讀取手錶 BLE GATT 服務與小米 MiBle 狀態...", android.widget.Toast.LENGTH_SHORT).show();
 
@@ -6232,9 +6378,9 @@ public class NotifyWeatherHook {
                                 int viewId = (Integer) viewIdField.get(act);
                                 android.app.PendingIntent pi = extractPendingIntentFromRemoteAction(act);
                                 if (pi != null) {
-                                    if (viewId == idLeft && foundDecline == null) {
+                                    if (idLeft != 0 && viewId == idLeft && foundDecline == null) {
                                         foundDecline = pi;
-                                    } else if (viewId == idRight && foundAnswer == null) {
+                                    } else if (idRight != 0 && viewId == idRight && foundAnswer == null) {
                                         foundAnswer = pi;
                                     }
                                 }
@@ -6251,33 +6397,30 @@ public class NotifyWeatherHook {
                 for (android.app.Notification.Action action : n.actions) {
                     if (action == null || action.actionIntent == null) continue;
                     String title = action.title != null ? action.title.toString().toLowerCase(Locale.ROOT) : "";
-                    if (title.contains("接聽") || title.contains("通話") || title.contains("answer")
-                            || title.contains("accept") || title.contains("応答") || title.contains("수락")) {
-                        if (foundAnswer == null) foundAnswer = action.actionIntent;
-                    } else if (title.contains("掛斷") || title.contains("拒接") || title.contains("拒絕")
-                            || title.contains("結束") || title.contains("decline") || title.contains("reject")
-                            || title.contains("hang") || title.contains("拒否") || title.contains("切断") || title.contains("거절")) {
+                    if (title.contains("掛斷") || title.contains("挂断") || title.contains("拒接")
+                            || title.contains("拒絕") || title.contains("拒绝") || title.contains("結束")
+                            || title.contains("decline") || title.contains("reject") || title.contains("hang")
+                            || title.contains("拒否") || title.contains("切断") || title.contains("거절")) {
                         if (foundDecline == null) foundDecline = action.actionIntent;
+                    } else if (title.contains("接聽") || title.contains("接听") || title.contains("接通")
+                            || title.contains("answer") || title.contains("accept")
+                            || title.contains("応答") || title.contains("수락")) {
+                        if (foundAnswer == null) foundAnswer = action.actionIntent;
                     }
-                }
-                // Fallback if 2 actions without matched text
-                if (foundDecline == null && foundAnswer == null && n.actions.length == 2) {
-                    foundDecline = n.actions[0].actionIntent;
-                    foundAnswer = n.actions[1].actionIntent;
                 }
             }
 
             if (foundDecline != null) {
                 HookBridge.setObjectField(ns50, sNs50DeclineField, foundDecline);
                 sCachedVoipDeclineIntent = foundDecline;
-            } else if (existingW != null) {
+            } else {
                 sCachedVoipDeclineIntent = existingW;
             }
 
             if (foundAnswer != null) {
                 HookBridge.setObjectField(ns50, sNs50AnswerField, foundAnswer);
                 sCachedVoipAnswerIntent = foundAnswer;
-            } else if (existingX != null) {
+            } else {
                 sCachedVoipAnswerIntent = existingX;
             }
 
@@ -7721,26 +7864,36 @@ public class NotifyWeatherHook {
             i.putExtra("msg", msg);
             i.putExtra("done", done);
             i.putExtra("success", success);
-            ctx.sendBroadcast(i);
+            BridgeIpc.sendReport(ctx, i);
         } catch (Throwable ignored) {
         }
     }
 
-    private static synchronized void runOfficialZeppDfuV5ZpkInstall(Context ctx, ClassLoader cl, byte[] deviceZipBytes, String appLabel) {
+    private static void runOfficialZeppDfuV5ZpkInstall(Context ctx, ClassLoader cl, byte[] deviceZipBytes, String appLabel) {
         String label = (appLabel != null && !appLabel.isEmpty()) ? appLabel : "ZeppOS 小程式";
-        if (sZpkInstallActive || sAgpsTransferActive) {
+        if (!TRANSFERS.beginInstall()) {
             broadcastZpkProgress(ctx, "⚠️ 已有其他藍牙傳輸正在進行中，請稍候完成再試。", true, false);
             return;
         }
 
+        try {
+            installDeviceZip(ctx, cl, deviceZipBytes, label);
+        } catch (Throwable t) {
+            logError("[ZeppDfuV5] Installation failed", t);
+            broadcastZpkProgress(ctx, "小程式安裝失敗，請確認藍牙連線", true, false);
+        } finally {
+            TRANSFERS.finishInstall();
+        }
+    }
+
+    private static void installDeviceZip(Context ctx, ClassLoader cl, byte[] deviceZipBytes, String label) {
         // Triple Safety Check #1 (service-side re-validation before touching BLE!)
-        if (deviceZipBytes == null || deviceZipBytes.length < 512 || deviceZipBytes.length > 4 * 1024 * 1024
+        if (deviceZipBytes == null || deviceZipBytes.length < 512 || deviceZipBytes.length > 450 * 1024
                 || deviceZipBytes[0] != 0x50 || deviceZipBytes[1] != 0x4B
                 || deviceZipBytes[2] != 0x03 || deviceZipBytes[3] != 0x04) {
             broadcastZpkProgress(ctx, "❌ 服務端安全驗證失敗：無效的 device.zip 資料。", true, false);
             return;
         }
-        ZeppAppMetadataManager.extractAndCacheFromDeviceZip(ctx, deviceZipBytes);
         try {
             boolean hasAppJson = false;
             boolean hasAppBin = false;
@@ -7759,7 +7912,10 @@ public class NotifyWeatherHook {
                         java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
                         byte[] tmp = new byte[4096];
                         int r;
-                        while ((r = zis.read(tmp)) != -1) baos.write(tmp, 0, r);
+                        while ((r = zis.read(tmp)) != -1) {
+                            if (baos.size() + r > 128 * 1024) throw new java.io.IOException("app.json too large");
+                            baos.write(tmp, 0, r);
+                        }
                         appJsonText = new String(baos.toByteArray(), StandardCharsets.UTF_8);
                     } else if ("app.bin".equals(n)) {
                         hasAppBin = true;
@@ -7954,23 +8110,7 @@ public class NotifyWeatherHook {
                     pos = end;
                 }
                 byte[] ackD4 = waitForDfuResponse((byte) 0xD4, 12000L);
-                boolean d4Ok = false;
-                if (ackD4 != null && ackD4.length >= 2) {
-                    if (ackD4.length >= 6) {
-                        // Official DfuV5 0xD4 format (TransferContinueResponse / Lu8b0):
-                        // 10 D4 [receivedSize 4B LE] [retry 1B] [receivedDataState: 01=continue, 02=all_received]
-                        // e.g.Chunk 1: 10 D4 00 20 00 00 00 01 (8192 bytes, state=01 continue)
-                        //     Final  : 10 D4 B9 53 00 00 00 02 (21433 bytes, state=02 complete!)
-                        long watchRecvBytes = readUint32LE(ackD4, 2);
-                        int retryFlag = (ackD4.length >= 7) ? (ackD4[6] & 0xFF) : 0;
-                        int dataState = (ackD4.length >= 8) ? (ackD4[7] & 0xFF) : 1;
-                        d4Ok = (watchRecvBytes > sent) && (retryFlag == 0);
-                        logInfo("[ZeppDfuV5] 0xD4 ACK: watchRecv=" + watchRecvBytes + "/" + windowEnd
-                                + ", retry=" + retryFlag + ", state=0x" + String.format("%02X", dataState));
-                    } else {
-                        d4Ok = true;
-                    }
-                }
+                boolean d4Ok = validDfuAck(ackD4, windowEnd, totalSize);
                 if (!d4Ok) {
                     broadcastZpkProgress(ctx, "❌ 手錶分塊確認 (0xD4) 異常 (" + (ackD4 != null ? bytesToHex(ackD4) : "逾時") + ")，已安全中止。", true, false);
                     return;
@@ -8003,6 +8143,7 @@ public class NotifyWeatherHook {
             byte[] respD6 = waitForDfuResponse((byte) 0xD6, 20000L);
             logInfo("[ZeppDfuV5] 0xD6 resp: " + (respD6 != null ? bytesToHex(respD6) : "timeout"));
             if (respD6 != null && respD6.length >= 3 && respD6[2] == 0x01) {
+                ZeppAppMetadataManager.extractAndCacheFromDeviceZip(ctx, deviceZipBytes);
                 broadcastZpkProgress(ctx, "🎉 安裝完成！" + label + " 已成功安裝至 Balance 2，請在手錶應用程式列表開啟使用！", true, true);
             } else {
                 broadcastZpkProgress(ctx, "⚠️ 手錶 0xD6 回應 (" + (respD6 != null ? bytesToHex(respD6) : "逾時") + ")，請檢查手錶應用程式列表是否已出現。", true, false);
@@ -8101,6 +8242,12 @@ public class NotifyWeatherHook {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    static boolean validDfuAck(byte[] ack, int end, int total) {
+        // DfuV5: 10 D4 <cumulative count LE32> <retry> <continue=1 / complete=2>
+        return ack != null && ack.length >= 8 && ack[0] == 0x10 && (ack[1] & 255) == 0xD4
+                && readUint32LE(ack, 2) == end && ack[6] == 0 && ack[7] == (end == total ? 2 : 1);
     }
 
     private static byte[] waitForDfuResponse(byte expectedCmd, long timeoutMs) throws InterruptedException {

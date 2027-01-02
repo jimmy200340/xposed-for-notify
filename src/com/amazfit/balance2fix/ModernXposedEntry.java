@@ -115,6 +115,7 @@ public class ModernXposedEntry extends XposedModule {
     @Override
     public void onSystemServerStarting(SystemServerStartingParam param) {
         if (param == null) return;
+        HookBridge.logInfo(TAG, "Initializing system_server Telecom hooks");
         VoipTelecomGuard.initForSystemServer(param.getClassLoader());
     }
 

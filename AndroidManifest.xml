@@ -1,13 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.amazfit.balance2fix"
-    android:versionCode="20"
-    android:versionName="3.8">
+    android:versionCode="24"
+    android:versionName="3.10.0">
 
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <permission android:name="com.amazfit.balance2fix.permission.COMMAND"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.amazfit.balance2fix.permission.COMMAND" />
 
     <application
+        android:allowBackup="false"
         android:label="@string/app_name"
         android:description="@string/xposed_desc"
         android:icon="@mipmap/ic_launcher"
@@ -15,6 +21,10 @@
         android:hasCode="true"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <receiver android:name=".SwitchReceiver" android:exported="true" />
+        <provider android:name=".LegacyRelay" android:exported="true"
+            android:authorities="com.amazfit.balance2fix.relay" />
 
         <activity
             android:name=".MainActivity"
